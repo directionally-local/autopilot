@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.37.2](https://github.com/directionally-local/autopilot/compare/v3.37.1...v3.37.2) (2026-12-01)
+
+
+### Bug Fixes
+
+* **agent:** guarantee reasoning_content passthrough on tool-call turns ([#1257](https://github.com/directionally-local/autopilot/issues/1257)) ([f3eab5b](https://github.com/directionally-local/autopilot/commit/f3eab5be2349dd74142b5fd6169d3fc2f9802d5e))
+
 ## [3.37.1](https://github.com/directionally-local/autopilot/compare/v3.37.0...v3.37.1) (2026-11-28)
 
 
