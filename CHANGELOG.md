@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.37.3](https://github.com/directionally-local/autopilot/compare/v3.37.2...v3.37.3) (2026-12-03)
+
+
+### Bug Fixes
+
+* **agent:** compact between tool iterations in print mode and the session server (ENG-215) ([#1344](https://github.com/directionally-local/autopilot/issues/1344)) ([7b52abc](https://github.com/directionally-local/autopilot/commit/7b52abc6dc7d7b79c950129de76db6e5ef721b5a))
+
 ## [3.37.2](https://github.com/directionally-local/autopilot/compare/v3.37.1...v3.37.2) (2026-12-01)
 
 
