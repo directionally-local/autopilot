@@ -30,7 +30,9 @@ import { ToolExecutor, ALL_TOOLS, toolsForSession, permissionFromHook } from "..
 import type { PermissionDecision, PermissionRequest } from "../tools/executor.js";
 import type { ChatMessage, ContentPart } from "../agent/messages.js";
 import { saveSession, loadSession, listSessions, sessionsDir, type SessionFile } from "../sessions.js";
-import { sessionFileCompactionTarget } from "../agent/context-budget.js";
+import { effectiveInputBudget, hardCompactionThreshold, sessionFileCompactionTarget } from "../agent/context-budget.js";
+import { hostIterationCompaction } from "../agent/host-compaction.js";
+import { summarizeMessagesViaLlm } from "../agent/llm-summarize.js";
 import { logger } from "../util/logger.js";
 import { createSseStream, type SseClient } from "./sse.js";
 import { getOpenApiSpec } from "./openapi.js";
@@ -1141,6 +1143,31 @@ async function runAgentTurnForSession(active: ActiveSession, config: AutopilotCo
   const turnId = active.nextTurnId ?? makeTurnId();
   active.nextTurnId = undefined;
   active.lastTurnId = turnId;
+  // Compaction between tool iterations, the rule the TUI already uses: a
+  // server session otherwise grows to the loop's preflight budget (the
+  // model's window), so every request carries a 200K+ token prompt (ENG-215).
+  const compactBetweenIterations = hostIterationCompaction({
+    model: sessionFile.model,
+    target: compaction,
+    absoluteCapTokens: config.autoCompactCapTokens,
+    deps: {
+      compiledContext: config.compiledContext ?? true,
+      summarize: (compactionMessages, compactOpts) =>
+        summarizeMessagesViaLlm({ ...llmAuthFromConfig(config), model: sessionFile.model, messages: compactionMessages, ...compactOpts }),
+      cwd: sessionFile.cwd,
+      budgetTokens: effectiveInputBudget(sessionFile.model),
+      hardThresholdTokens: hardCompactionThreshold(sessionFile.model, { absoluteCapTokens: config.autoCompactCapTokens }),
+      trace: active.trace,
+      turnId,
+      notify: (_kind, text) => {
+        if (active.publishDlEvent) active.publishDlEvent("status", { detail: text });
+        for (const client of active.sseClients) client.send("warning", { message: text });
+      },
+      save: async () => {
+        await saveSession(sessionFile);
+      },
+    },
+  });
   try {
     if (run && runStore) {
       // SessionCore: same classification, subagent policy and completion check as every host.
@@ -1169,15 +1196,16 @@ async function runAgentTurnForSession(active: ActiveSession, config: AutopilotCo
         callbacks,
         trace: active.trace,
         turnId,
-        onIterationEnd: async (updatedMessages) => {
-          sessionFile.messages = updatedMessages;
+        onIterationEnd: async (updatedMessages, signal) => {
+          const compacted = await compactBetweenIterations(updatedMessages, signal);
+          sessionFile.messages = compacted;
           sessionFile.updatedAt = new Date().toISOString();
           await saveSession(sessionFile);
           if (runStore && active.runId) {
             const current = runStore.getRun(active.runId);
             if (current?.status === "running" || current?.status === "needs_input") runStore.recordCheckpoint(active.runId);
           }
-          return updatedMessages;
+          return compacted;
         },
       } }));
     } else {
@@ -1199,6 +1227,7 @@ async function runAgentTurnForSession(active: ActiveSession, config: AutopilotCo
         callbacks,
         trace: active.trace,
         turnId,
+        onIterationEnd: compactBetweenIterations,
       } }));
     }
 
