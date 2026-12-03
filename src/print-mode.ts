@@ -20,7 +20,9 @@ import { ApiError, humanizeApiError } from "./util/errors.js";
 import { ModelHostError } from "./agent/model-retry.js";
 import { dlHeadlessMessage } from "./providers/dl-growth.js";
 import { saveSession, loadSession, listSessions, sessionsDir, type SessionFile } from "./sessions.js";
-import { ContextBudgetError, sessionFileCompactionTarget } from "./agent/context-budget.js";
+import { ContextBudgetError, effectiveInputBudget, hardCompactionThreshold, sessionFileCompactionTarget } from "./agent/context-budget.js";
+import { hostIterationCompaction } from "./agent/host-compaction.js";
+import { summarizeMessagesViaLlm } from "./agent/llm-summarize.js";
 import { recordSubagentEvent } from "./tools/subagent-stats.js";
 import { completionCheckFromConfig } from "./agent/completion-check.js";
 import { isImagePath } from "./util/image.js";
@@ -42,7 +44,7 @@ import { defaultCoauthor } from "./util/dl-identity.js";
 export type PrintFormat = "text" | "json" | "stream-json";
 
 export interface PrintModeOpts
-  extends Pick<AutopilotConfig, "openrouterApiKey" | "requestyApiKey" | "baseUrl" | "apiKey" | "openrouterProvider" | "subagentPolicy" | "completionCheck" | "imageMaxEdge" | "imageQuality" | "modesEnabled"> {
+  extends Pick<AutopilotConfig, "openrouterApiKey" | "requestyApiKey" | "baseUrl" | "apiKey" | "openrouterProvider" | "subagentPolicy" | "completionCheck" | "imageMaxEdge" | "imageQuality" | "modesEnabled" | "compiledContext" | "autoCompactCapTokens"> {
   model: string;
   reasoningEffort?: ReasoningEffort;
   prompt: string;
@@ -511,6 +513,40 @@ export async function runPrintMode(opts: PrintModeOpts): Promise<void> {
   herdr?.setSummary(opts.prompt);
   herdr?.report("working", { sessionId: sessionFile.id });
 
+  // Compaction between tool iterations, the rule the TUI already uses.
+  // Without it a long headless run only compacts in the loop's preflight
+  // (sized to the model's window), so every request carries a 200K+ token
+  // prompt instead of staying near the same cap (ENG-215).
+  const compaction = sessionFileCompactionTarget(sessionFile);
+  const onIterationEnd = hostIterationCompaction({
+    model: opts.model,
+    target: compaction,
+    absoluteCapTokens: opts.autoCompactCapTokens,
+    deps: {
+      compiledContext: opts.compiledContext ?? true,
+      summarize: (compactionMessages, compactOpts) =>
+        summarizeMessagesViaLlm({ ...auth, model: opts.model, messages: compactionMessages, ...compactOpts }),
+      cwd,
+      budgetTokens: effectiveInputBudget(opts.model),
+      hardThresholdTokens: hardCompactionThreshold(opts.model, { absoluteCapTokens: opts.autoCompactCapTokens }),
+      trace,
+      turnId,
+      notify: (kind, text) => {
+        if (format === "text") process.stderr.write(`\x1b[2m[${kind}] ${text}\x1b[0m\n`);
+        else if (format === "stream-json") emitStreamJson("compaction", { kind, message: text });
+      },
+      save: async () => {
+        await saveSession(sessionFile);
+      },
+      firePreCompact: (signal) => {
+        if (!hooks.hasEnabledHooks("PreCompact")) return;
+        void hooks
+          .fire("PreCompact", { event: "PreCompact", session_id: sessionFile.id, cwd, trigger: "auto" }, null, signal)
+          .catch(() => {});
+      },
+    },
+  });
+
   try {
     await runAgentTurn(assembleTurn({ cfg: opts, policy, host: {
       ...auth,
@@ -535,10 +571,11 @@ export async function runPrintMode(opts: PrintModeOpts): Promise<void> {
       headless: true,
       // --continue sessions grow across runs; archive older turns onto the
       // session file (saved below) instead of failing on context size.
-      compaction: sessionFileCompactionTarget(sessionFile),
+      compaction,
       callbacks,
       trace,
       turnId,
+      onIterationEnd,
     } }));
   } catch (err) {
     if (err instanceof BudgetExhaustedError) {
