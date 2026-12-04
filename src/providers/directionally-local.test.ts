@@ -641,6 +641,15 @@ describe("Directionally Local free tier", () => {
       assert.match(describeDlError("suspended")!, /account is suspended.*Your own key works now: \/provider$/);
       assert.strictEqual(describeDlError("dl_only", { message: "From the service." }), "From the service.");
       assert.strictEqual(describeDlError("dl_only"), "Free tokens work inside dl only. For any other tool, pick a plan at https://dl.new/plans.");
+      // The dl.new plan's own refusals: the service's sentence verbatim (it names the plan, the
+      // reset and the upgrade), never the presets' generic credit wrapper; fallbacks keep the same
+      // points in this file's voice.
+      const freePlan = "Your Free plan's 10M tokens this week (95.5% caching applied) are used. They reset Mon 00:00 UTC. Upgrade at https://dl.new: Starter $7/mo for ~62M a week.";
+      assert.strictEqual(describeDlError("free_plan_limit", { message: freePlan }), freePlan);
+      assert.match(describeDlError("free_plan_limit", { resetsAt: "2026-11-09T00:00:00.000Z", ...tokyo })!, /^You've used this week's Free plan allowance\. It's back Mon 09:00\. Pick a plan at https:\/\/dl\.new/);
+      const capacity = "Free capacity is full this week. It opens again Mon 00:00 UTC. Starter is $7/mo: DeepSeek V4.1 Flash, ~62M tokens a week.";
+      assert.strictEqual(describeDlError("free_capacity_full", { message: capacity }), capacity);
+      assert.match(describeDlError("free_capacity_full", { resetsAt: "2026-11-09T00:00:00.000Z", ...tokyo })!, /^Free capacity is full this week\. It opens again Mon 09:00\. Pick a plan at https:\/\/dl\.new/);
       assert.strictEqual(describeDlError("below_bar", { message: "From the service." }), "From the service.");
       assert.match(describeDlError("below_bar")!, /contact@directionallylocal\.com/);
       assert.strictEqual(describeDlError("rate_limited", { retryAfter: 12 }), "Directionally Local is limiting how fast you send requests; try again in 12 seconds.");
@@ -722,6 +731,10 @@ describe("Directionally Local free tier", () => {
       [403, { error: { code: "not_invited" } }, /isn't on the free tier.*\/provider$/, 1],
       [403, { error: { code: "suspended" } }, /account is suspended/, 1],
       [403, { error: { code: "dl_only", message: "Free tokens work inside dl only. For any other tool, pick a plan at https://dl.new/plans." } }, /^autopilot: Free tokens work inside dl only\. For any other tool, pick a plan at https:\/\/dl\.new\/plans\.$/, 1],
+      // A Free account at its weekly limit vs the shared pool full: the service's own sentences,
+      // with no "out of credit / add credit" wrapper around them.
+      [402, { error: { code: "free_plan_limit", message: "Your Free plan's 10M tokens this week (95.5% caching applied) are used. They reset Mon 00:00 UTC. Upgrade at https://dl.new: Starter $7/mo for ~62M a week.", resetsAt: "2026-11-09T00:00:00.000Z" } }, /^autopilot: Your Free plan's 10M tokens this week \(95\.5% caching applied\) are used\. They reset Mon 00:00 UTC\./, 1],
+      [402, { error: { code: "free_capacity_full", message: "Free capacity is full this week. It opens again Mon 00:00 UTC. Starter is $7/mo: DeepSeek V4.1 Flash, ~62M tokens a week.", resetsAt: "2026-11-09T00:00:00.000Z" } }, /^autopilot: Free capacity is full this week\. It opens again Mon 00:00 UTC\./, 1],
       [403, { error: { code: "below_bar", message: "Free tokens are for established GitHub accounts. Email contact@directionallylocal.com." } }, /^autopilot: Free tokens are for established GitHub accounts\. Email contact@directionallylocal\.com\.$/, 1],
       [503, { error: { code: "service_paused" } }, /Free tokens are paused for everyone\. Your own key works now: \/provider$/, 1],
       [503, { error: { code: "service_paused", reason: "weekly_budget", resetsAt: "2026-11-09T00:00:00.000Z" } }, /Free tokens are paused for everyone until \w{3} \d\d:\d\d\. Your own key works now: \/provider$/, 1],
