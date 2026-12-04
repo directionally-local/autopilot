@@ -842,6 +842,16 @@ export function describeDlError(code: string, extra: DlErrorExtra = {}): string 
     case "dl_only":
       // Free tokens were used from another tool; the service's sentence says what to do.
       return extra.message ?? `Free tokens work inside dl only. For any other tool, pick a plan at ${DL_PLANS_URL}.`;
+    case "free_plan_limit":
+      // The dl.new Free plan's weekly allowance (402 free_plan_limit). The service's sentence names
+      // the plan, the reset and where to upgrade, so show it as written; without one, write the
+      // same points here. Either way this must not fall through to the presets' generic "out of
+      // credit / add credit" wrapper, which is wrong for a weekly limit.
+      return extra.message ?? `You've used this week's Free plan allowance. It's back ${formatLocalTime(extra.resetsAt ?? nextWeekStart(extra.now), extra)}. Pick a plan at ${DL_PLANS_URL} to keep going.`;
+    case "free_capacity_full":
+      // The shared Free weekly pool is full for everyone (402 free_capacity_full): not this
+      // person's allowance, so say so and name when it opens again.
+      return extra.message ?? `Free capacity is full this week. It opens again ${formatLocalTime(extra.resetsAt ?? nextWeekStart(extra.now), extra)}. Pick a plan at ${DL_PLANS_URL} to keep going.`;
     case "rate_limited": {
       const s = extra.retryAfter && extra.retryAfter > 0 ? Math.ceil(extra.retryAfter) : undefined;
       return `Directionally Local is limiting how fast you send requests; try again${s ? ` in ${s} second${s === 1 ? "" : "s"}` : " shortly"}.`;
