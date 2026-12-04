@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.37.4](https://github.com/directionally-local/autopilot/compare/v3.37.3...v3.37.4) (2026-12-04)
+
+
+### Bug Fixes
+
+* **agent:** honest 402s for the Free plan limit and a full free pool (ENG-55) ([#1346](https://github.com/directionally-local/autopilot/issues/1346)) ([7f46a6f](https://github.com/directionally-local/autopilot/commit/7f46a6fc0636b510c491e2fc411f93651d262071))
+
 ## [3.37.3](https://github.com/directionally-local/autopilot/compare/v3.37.2...v3.37.3) (2026-12-03)
 
 
