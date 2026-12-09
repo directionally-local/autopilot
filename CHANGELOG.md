@@ -1,5 +1,17 @@
 # Changelog
 
+## [3.37.5](https://github.com/directionally-local/autopilot/compare/v3.37.4...v3.37.5) (2026-12-09)
+
+
+### Bug Fixes
+
+* **release:** the ACP SDK bump shipped inside 3.37.4 but was never published, so release a patch (ENG-476) ([#1351](https://github.com/directionally-local/autopilot/issues/1351)) ([74c78ee](https://github.com/directionally-local/autopilot/commit/74c78ee29fda2dea8bd5fed3c6d47955e4dfa844))
+
+
+### Chores
+
+* release 3.37.5 ([#1352](https://github.com/directionally-local/autopilot/issues/1352)) ([1671f83](https://github.com/directionally-local/autopilot/commit/1671f83f964a815ea117e7afa779bb2f06622734))
+
 ## [3.37.4](https://github.com/directionally-local/autopilot/compare/v3.37.3...v3.37.4) (2026-12-04)
 
 
