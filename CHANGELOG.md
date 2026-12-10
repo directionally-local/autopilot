@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.38.0](https://github.com/directionally-local/autopilot/compare/v3.37.5...v3.38.0) (2026-12-10)
+
+
+### Features
+
+* **skills:** run a named skill directly with /&lt;name&gt; (ENG-520) ([#1354](https://github.com/directionally-local/autopilot/issues/1354)) ([dc34ad0](https://github.com/directionally-local/autopilot/commit/dc34ad08752689c86b35e10f8effe5fcc99c4a75))
+
 ## [3.37.5](https://github.com/directionally-local/autopilot/compare/v3.37.4...v3.37.5) (2026-12-09)
 
 
