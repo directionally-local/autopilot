@@ -226,6 +226,9 @@ export interface AgentTurnOpts extends LlmAuth {
   sessionStartRecall?: (query: string) => Promise<HybridResult[]>;
   /** Skills DB for semantic skill routing. */
   skillsDb?: SqliteDatabase;
+  /** The user invoked a skill by name (`/<skill>`, ENG-520): skip auto-matching
+   *  so a different skill can't be chosen over the one they asked for. */
+  suppressSkillRouting?: boolean;
   /** Config for skill routing. */
   skillRoutingConfig?: {
     embeddingModel?: string;

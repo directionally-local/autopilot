@@ -57,9 +57,9 @@ import {
   createSkill,
   deleteSkill,
   findSkillFile,
-  listAllSkills,
   setSkillEnabled,
 } from "../skills/manager.js";
+import { formatSkillsListing, listInvocableSkills } from "../skills/invoke.js";
 import {
   addCheckpoint,
   loadSession,
@@ -147,6 +147,8 @@ export interface SlashContext {
   setShowHelpMenu: (v: boolean) => void;
   setShowMemoryPicker: (v: boolean) => void;
   setShowSkillsPicker: (v: boolean) => void;
+  /** Re-read the skills the `/` picker offers after /skills changed them (ENG-520). */
+  reloadSkills?: () => void;
   setShowShellPicker: (v: boolean) => void;
   setShowChangelogImagePicker: (v: boolean) => void;
   setChangelogImageRepo: React.Dispatch<React.SetStateAction<{ owner: string; name: string } | null>>;
@@ -1092,37 +1094,21 @@ const handleSkills: Handler = (ctx, rest) => {
   const sub = rest[0]?.toLowerCase() ?? "";
   const subRest = rest.slice(1).join(" ").trim();
 
-  if (sub === "") {
-    ctx.setShowSkillsPicker(true);
-    return true;
-  }
-
-  if (sub === "list") {
-    void listAllSkills(process.cwd())
-      .then((all) => {
-        const lines: string[] = [];
-        if (all.project.length > 0) {
-          lines.push("project skills:");
-          for (const s of all.project) {
-            const status = s.enabled ? "✓" : "✗";
-            lines.push(`  ${status} ${s.name} — ${s.description || "no description"} (${s.estimatedTokens} tokens)`);
-          }
-        }
-        if (all.global.length > 0) {
-          lines.push("global skills:");
-          for (const s of all.global) {
-            const status = s.enabled ? "✓" : "✗";
-            lines.push(`  ${status} ${s.name} — ${s.description || "no description"} (${s.estimatedTokens} tokens)`);
-          }
-        }
-        if (lines.length === 0) {
-          lines.push("no skills found. create one with /skills add <name>");
-        }
-        setEvents((e) => [...e, { kind: "info", key: mkKey(), text: lines.join("\n") }]);
+  // Bare `/skills` and `/skills list` print the skills with the name to type
+  // for each (ENG-520). `/skills menu` keeps the old management picker.
+  if (sub === "" || sub === "list") {
+    void listInvocableSkills(process.cwd())
+      .then((skills) => {
+        setEvents((e) => [...e, { kind: "info", key: mkKey(), text: formatSkillsListing(skills) }]);
       })
       .catch((err) => {
         setEvents((e) => [...e, { kind: "error", key: mkKey(), text: `failed to list skills: ${(err as Error).message}` }]);
       });
+    return true;
+  }
+
+  if (sub === "menu") {
+    ctx.setShowSkillsPicker(true);
     return true;
   }
 
@@ -1134,6 +1120,7 @@ const handleSkills: Handler = (ctx, rest) => {
     }
     void createSkill({ name, scope: "project", cwd: process.cwd() })
       .then((result) => {
+        ctx.reloadSkills?.();
         setEvents((e) => [
           ...e,
           { kind: "info", key: mkKey(), text: `created skill '${name}' → ${result.filepath}` },
@@ -1178,6 +1165,7 @@ const handleSkills: Handler = (ctx, rest) => {
     }
     void deleteSkill(name, process.cwd())
       .then((result) => {
+        ctx.reloadSkills?.();
         setEvents((e) => [...e, { kind: "info", key: mkKey(), text: `deleted skill '${name}' (${result.filepath})` }]);
       })
       .catch((err) => {
@@ -1194,6 +1182,7 @@ const handleSkills: Handler = (ctx, rest) => {
     }
     void setSkillEnabled(name, true, process.cwd())
       .then((result) => {
+        ctx.reloadSkills?.();
         setEvents((e) => [...e, { kind: "info", key: mkKey(), text: `enabled skill '${name}' (${result.filepath})` }]);
       })
       .catch((err) => {
@@ -1210,6 +1199,7 @@ const handleSkills: Handler = (ctx, rest) => {
     }
     void setSkillEnabled(name, false, process.cwd())
       .then((result) => {
+        ctx.reloadSkills?.();
         setEvents((e) => [...e, { kind: "info", key: mkKey(), text: `disabled skill '${name}' (${result.filepath})` }]);
       })
       .catch((err) => {
@@ -1223,7 +1213,7 @@ const handleSkills: Handler = (ctx, rest) => {
     {
       kind: "info",
       key: mkKey(),
-      text: "usage: /skills list | add <name> | edit <name> | delete <name> | enable <name> | disable <name>",
+      text: "usage: /skills [list|menu] | add <name> | edit <name> | delete <name> | enable <name> | disable <name>",
     },
   ]);
   return true;
@@ -2305,4 +2295,13 @@ export function dispatchSlashCommand(ctx: SlashContext, cmd: string): boolean | 
   const handler = handlers[c];
   if (!handler) return false;
   return handler(ctx, rest, arg);
+}
+
+/**
+ * Every command this dispatcher answers, without the slash. `BUILTIN_HANDLER_NAMES`
+ * in commands/builtins.ts must list these (a test keeps them in step): a skill
+ * with one of these names can never run, because the command wins first.
+ */
+export function builtinHandlerNames(): string[] {
+  return Object.keys(handlers).map((key) => key.replace(/^\//, ""));
 }

@@ -98,6 +98,7 @@ import { prepareAutoFresh } from "./agent/auto-fresh.js";
 import { classifyTurnFailure, createTurnCallbacks, settleTurnEvents } from "./ui/turn-callbacks.js";
 import { continuePrompt, type WhereYouLeftOff } from "./ui/resume-summary.js";
 import { buildPromptContent, expandCustomCommand, turnReasoningEffort } from "./ui/prepare-prompt.js";
+import { expandSkillCommand, listInvocableSkills, pickerSkills } from "./skills/invoke.js";
 import { freshSuggestion, INIT_TIP, turnNudges } from "./ui/turn-nudges.js";
 import { classifyNextMessage, makeTurnId } from "./trace/index.js";
 import { toOpenAIToolDefs } from "./tools/registry.js";
@@ -364,6 +365,8 @@ function App({
   // Bumped after every customCommandsRef change so App re-renders and the
   // bridge snapshot picks up the new commands.
   const [, setCustomCommandsVersion] = useState(0);
+  // Same for the skills the `/` picker offers (ENG-520).
+  const [, setSkillsVersion] = useState(0);
 
   const cacheStableRef = useRef(initialCfg?.cacheStablePrompts !== false);
   /**
@@ -556,6 +559,8 @@ function App({
   }, [initialPrompt, cfg]);
   const flushTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const customCommandsRef = useRef<CustomCommand[]>([]);
+  /** Skills the `/` picker offers for direct `/<name>` runs (ENG-520). */
+  const skillsRef = useRef<{ name: string; description?: string }[]>([]);
 
   useEffect(() => {
     if (!cfg) return;
@@ -569,6 +574,8 @@ function App({
       setKimiMdStale,
       customCommandsRef,
       setCustomCommandsVersion,
+      skillsRef,
+      setSkillsVersion,
     });
   }, [cfg, setEvents]);
 
@@ -643,6 +650,18 @@ function App({
       ]);
     }
   }, [setEvents]);
+
+  /** Re-read what `/` offers after /skills changed the files (ENG-520). */
+  const reloadSkills = useCallback(() => {
+    void listInvocableSkills(process.cwd())
+      .then((skills) => {
+        skillsRef.current = pickerSkills(skills);
+        setSkillsVersion((v) => v + 1);
+      })
+      .catch(() => {
+        // Best effort; /skills reports a failed listing itself.
+      });
+  }, []);
 
   useEffect(() => {
     if (!cfg || updateCheckedRef.current) return;
@@ -1073,6 +1092,7 @@ function App({
     setCommandPicker,
     setShowMemoryPicker,
     setShowSkillsPicker,
+    reloadSkills,
     setShowShellPicker,
     setShowChangelogImagePicker,
     setChangelogImageRepo,
@@ -1128,7 +1148,7 @@ function App({
     setCfg, setMode, setEvents, setUsage, setSessionUsage,
     setShowModelPicker, setProviderSetup, setShowModePicker,
     setShowInboxModal, setShowHelpMenu,
-    setShowMemoryPicker, setShowSkillsPicker, setShowShellPicker,
+    setShowMemoryPicker, setShowSkillsPicker, reloadSkills, setShowShellPicker,
     setShowChangelogImagePicker, setChangelogImageRepo,
     setShowLspWizard, setShowCommandList,
     setCommandWizard, setCommandPicker,
@@ -1313,6 +1333,9 @@ function App({
 
       let overrideModel: string | undefined;
       let overrideEffort: ReasoningEffort | undefined;
+      // The user typed `/<skill>` (ENG-520): the turn carries that skill, so
+      // auto-matching must not add or prefer another one.
+      let skillInvoked = false;
 
       // `! <command>`: run it in the user's terminal, then carry on with the
       // turn so the model can act on the output (e.g. `! npm login`, then
@@ -1349,6 +1372,22 @@ function App({
           overrideEffort = expanded.effort;
           display = trimmed;
           trimmed = expanded.prompt;
+        } else {
+          // Not a built-in or custom command: `/<skill>` runs that skill
+          // directly (ENG-520). An unknown or disabled name is said out loud
+          // and the line goes through as typed, without auto-matching.
+          const skillCommand = await expandSkillCommand(trimmed, process.cwd());
+          if (skillCommand) {
+            skillInvoked = true;
+            if (skillCommand.notice) {
+              const notice = skillCommand.notice;
+              setEvents((e) => [...e, { kind: "info", key: mkKey(), text: notice }]);
+            }
+            if (skillCommand.kind === "run") {
+              display = trimmed;
+              trimmed = skillCommand.prompt;
+            }
+          }
         }
       }
 
@@ -1681,6 +1720,8 @@ function App({
           },
           sessionStartRecall: sessionStartRecallRef.current ?? undefined,
           skillsDb: getMemoryDb() ?? undefined,
+          // A `/skill` the user ran by name owns this turn's skill context.
+          suppressSkillRouting: skillInvoked,
           skillRoutingConfig: {
             embeddingModel: cfg.memoryEmbeddingModel,
             embeddingAuth: embeddingAuthFromConfig(cfg),
@@ -2404,6 +2445,7 @@ function App({
       planOptions,
       queuePlan: queuePlanDraft ? { prompts: queuePlanPreview(queuePlanDraft).map((p) => p.text) } : null,
       customCommands: customCommandsRef.current.map((c) => ({ name: c.name, description: c.description })),
+      skills: skillsRef.current,
       currentShell: cfg?.shell ?? "auto",
       memoryEnabled: tuiMemoryEnabled(cfg),
       memoryCount: memStats?.totalCount ?? 0,
