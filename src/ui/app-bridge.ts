@@ -98,6 +98,9 @@ export interface AppSnapshot {
   queuePlan: { prompts: string[] } | null;
   /** The user's custom slash commands, for the `/` picker. */
   customCommands: { name: string; description?: string }[];
+  /** Skills the user can run with `/<name>` (ENG-520), for the `/` picker.
+   *  Built-in command names are left out: the built-in runs instead. */
+  skills: { name: string; description?: string }[];
   currentShell: string;
   memoryEnabled: boolean;
   /** Live memories for the current repo (0 when memory is off). */

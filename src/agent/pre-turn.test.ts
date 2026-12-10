@@ -115,6 +115,30 @@ test("skill routing is skipped for light tier with a short prompt", async () => 
   assert.equal(pre.skillResult, undefined);
 });
 
+test("skill routing is skipped when the user invoked a skill by name", async () => {
+  const skillsDb = new Proxy(
+    {},
+    {
+      get() {
+        throw new Error("skillsDb must not be touched");
+      },
+    },
+  );
+  const opts = makeOpts({
+    suppressSkillRouting: true,
+    // Heavy tier and a long prompt: this would route without the flag.
+    messages: [
+      { role: "system", content: "p" },
+      { role: "user", content: "review the whole diff carefully and tell me what is wrong" },
+    ],
+    intentClassification: { intent: "code", tier: "heavy", rawScore: 1, confidence: 1 },
+    skillsDb: skillsDb as unknown as AgentTurnOpts["skillsDb"],
+    skillRoutingConfig: {},
+  });
+  const pre = await prepareTurn(opts);
+  assert.equal(pre.skillResult, undefined);
+});
+
 test("delegationDirective resolves through a promise", async () => {
   const pre = await prepareTurn(makeOpts({ delegationDirective: Promise.resolve("delegate to a worker") }));
   assert.equal(pre.delegationDirective, "delegate to a worker");

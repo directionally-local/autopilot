@@ -50,3 +50,65 @@ export const BUILTIN_COMMANDS: SlashItem[] = [
 export const BUILTIN_COMMAND_NAMES = new Set(
   BUILTIN_COMMANDS.map((c) => c.name.toLowerCase()),
 );
+
+/**
+ * Every slash command Autopilot answers itself: the handlers in
+ * src/ui/slash-commands.ts plus `/now`, which the input layer answers before
+ * dispatch. This is the set that wins over a skill of the same name (a skill
+ * can never take over a command), and it is deliberately larger than the
+ * picker list above — `/undo` and `/audit` run without being advertised.
+ * `builtinHandlerNames()` in ui/slash-commands.ts and a test keep the two in
+ * step.
+ */
+export const BUILTIN_HANDLER_NAMES: ReadonlySet<string> = new Set([
+  "exit",
+  "clear",
+  "fresh",
+  "reasoning",
+  "cost",
+  "usage",
+  "invite",
+  "upgrade",
+  "request",
+  "shell",
+  "model",
+  "jev",
+  "subagents",
+  "key",
+  "provider",
+  "settings",
+  "tour",
+  "ideas",
+  "mode",
+  "plan",
+  "auto",
+  "edit",
+  "skills",
+  "memory",
+  "resume",
+  "status",
+  "continue",
+  "checkpoint",
+  "undo",
+  "audit",
+  "compact",
+  "good",
+  "bad",
+  "init",
+  "setup-import",
+  "update",
+  "feedback",
+  "mcp",
+  "lsp",
+  "hooks",
+  "trust",
+  "hello",
+  "bug",
+  "inbox",
+  "logout",
+  "command",
+  "remote",
+  "changelog-image",
+  "help",
+  "now",
+]);

@@ -254,6 +254,8 @@ export class RemoteAttachSession {
       planOptions: null,
       queuePlan: null,
       customCommands: [],
+      // A remote session's skills live on the server; nothing to offer here.
+      skills: [],
       currentShell: "auto",
       memoryEnabled: false,
       memoryCount: 0,

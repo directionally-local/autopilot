@@ -79,7 +79,7 @@ export const CATEGORIES: Category[] = [
     key: "skills",
     label: "Skills",
     commands: [
-      { command: "/skills list", description: "list all skills" },
+      { command: "/skills list", description: "list skills; run one with /<name> [prompt]" },
       { command: "/skills add <name>", description: "create a new skill", selectable: false },
       { command: "/skills edit <name>", description: "show path to a skill file", selectable: false },
       { command: "/skills delete <name>", description: "delete a skill", selectable: false },

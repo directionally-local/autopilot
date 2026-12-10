@@ -802,7 +802,7 @@ export class View implements AppBridge {
       if (s.permission) this.actions?.decidePermission("deny");
       return;
     }
-    this.syncCommands(s.customCommands);
+    this.syncCommands(s.customCommands, s.skills);
     this.syncEvents(s.events);
     this.syncStatus(s);
     const todos = JSON.stringify(s.tasks.map((t) => ({ id: t.id, title: t.title, status: t.status })));
@@ -971,14 +971,14 @@ export class View implements AppBridge {
     }
   }
 
-  private syncCommands(custom: { name: string; description?: string }[]): void {
+  private syncCommands(custom: { name: string; description?: string }[], skills: { name: string; description?: string }[]): void {
     if (this.opts.commands) {
       const key = JSON.stringify(this.opts.commands);
       if (key !== this.commandsKey) this.cam.send("SlashCommandsRegistered", { commands: this.opts.commands });
       this.commandsKey = key;
       return;
     }
-    this.commandsKey = syncSlashCommands(custom, this.commandsKey, (commands) => {
+    this.commandsKey = syncSlashCommands(custom, skills, this.commandsKey, (commands) => {
       this.cam.send("SlashCommandsRegistered", { commands });
     });
   }
@@ -3016,6 +3016,7 @@ export type RegisteredSlashCommand = { name: string; description?: string; args_
 /** Send the complete command list only when the serialized renderer payload changes. */
 export function syncSlashCommands(
   custom: { name: string; description?: string }[],
+  skills: { name: string; description?: string }[],
   lastKey: string | undefined,
   send: (commands: RegisteredSlashCommand[]) => void,
 ): string {
@@ -3025,8 +3026,22 @@ export function syncSlashCommands(
     { name: "agents", description: "Browse background agents and jobs" },
   ];
   const names = new Set(builtin.map((c) => c.name));
+  // A custom command with the same name as a skill wins, so the skill is
+  // dropped when the custom set claims the name first (below).
+  const customNames = new Set(custom.map((c) => c.name.toLowerCase()));
+  // Skills (ENG-520): listed so `/` finds them by name. `args_hint` without
+  // brackets makes the renderer insert `/<name> ` on pick instead of running a
+  // bare command, so the user can type the prompt before Enter.
+  const skillEntries: RegisteredSlashCommand[] = skills
+    .filter((s) => !names.has(s.name.toLowerCase()) && !customNames.has(s.name.toLowerCase()))
+    .map((s) => ({
+      name: s.name,
+      description: s.description ? `skill: ${s.description}` : "skill",
+      args_hint: "<prompt>",
+    }));
   const commands = [
     ...builtin,
+    ...skillEntries,
     ...custom
       .filter((c) => !names.has(c.name))
       .map((c) => ({ name: c.name, description: c.description ? `${c.description} (custom)` : "Custom command" })),

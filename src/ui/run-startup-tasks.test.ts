@@ -30,6 +30,8 @@ async function startupLines(cwd: string, cfg: Partial<Cfg>): Promise<ChatEvent[]
       setKimiMdStale: () => undefined,
       customCommandsRef: { current: [] },
       setCustomCommandsVersion: () => undefined,
+      skillsRef: { current: [] },
+      setSkillsVersion: () => undefined,
     });
     await settle();
   } finally {

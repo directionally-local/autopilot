@@ -18,14 +18,37 @@ describe("Camouflage event sync helpers", () => {
   it("registers slash commands only when the complete payload changes", () => {
     const sent: { name: string; description?: string; args_hint?: string }[][] = [];
     const send = (commands: { name: string; description?: string; args_hint?: string }[]) => sent.push(commands);
-    let key = syncSlashCommands([], undefined, send);
-    key = syncSlashCommands([], key, send);
-    key = syncSlashCommands([{ name: "review", description: "Review changes" }], key, send);
-    key = syncSlashCommands([{ name: "review", description: "Review changes" }], key, send);
-    key = syncSlashCommands([{ name: "review", description: "Review carefully" }], key, send);
+    let key = syncSlashCommands([], [], undefined, send);
+    key = syncSlashCommands([], [], key, send);
+    key = syncSlashCommands([{ name: "review", description: "Review changes" }], [], key, send);
+    key = syncSlashCommands([{ name: "review", description: "Review changes" }], [], key, send);
+    key = syncSlashCommands([{ name: "review", description: "Review carefully" }], [], key, send);
     assert.equal(sent.length, 3, "startup sends once, then only the add and edit changes");
     assert.ok(sent[0]!.some((command) => command.args_hint), "built-in argument hints are in the registered payload");
     assert.deepEqual(sent[2]!.at(-1), { name: "review", description: "Review carefully (custom)" });
+  });
+
+  it("registers skills as completions that insert /<name> instead of running bare", () => {
+    const sent: { name: string; description?: string; args_hint?: string }[][] = [];
+    const send = (commands: { name: string; description?: string; args_hint?: string }[]) => sent.push(commands);
+    syncSlashCommands(
+      [{ name: "deploy", description: "Ship it" }],
+      [
+        { name: "review", description: "Review the current diff" },
+        { name: "help", description: "Shadowed by the built-in" },
+        { name: "deploy", description: "A custom command owns this name" },
+      ],
+      undefined,
+      send,
+    );
+    const commands = sent[0]!;
+    const review = commands.find((command) => command.name === "review");
+    assert.deepEqual(review, { name: "review", description: "skill: Review the current diff", args_hint: "<prompt>" });
+    // A bracketed hint would make Enter run the command bare; a bare one inserts "/name ".
+    assert.ok(!review!.args_hint!.trimStart().startsWith("["), "picking a skill inserts /name, it does not run it");
+    assert.equal(commands.filter((command) => command.name === "help").length, 1, "a built-in name is never registered twice");
+    assert.equal(commands.filter((command) => command.name === "deploy").length, 1, "a custom command keeps its name");
+    assert.ok(!commands.some((command) => command.description?.startsWith("skill:") && command.name === "deploy"));
   });
 
   it("deduplicates repeated policy notices but keeps user-directed decisions", () => {
@@ -337,7 +360,7 @@ function baseSnapshot(over: Partial<AppSnapshot> = {}): AppSnapshot {
     events: [], busy: false, turnRunning: false, sessionId: null, workers: [], mode: "auto", modesEnabled: false,
     model: "vendor/model-x", usage: null, sessionUsage: null, contextLimit: 100_000, turnPhase: "waiting", currentTool: null,
     kimiMdStale: false, codeMode: false, intentTier: null, tasks: [], permission: null, modals: [], providerSetup: null,
-    resumeSessions: null, checkpoints: null, planOptions: null, queuePlan: null, customCommands: [],
+    resumeSessions: null, checkpoints: null, planOptions: null, queuePlan: null, customCommands: [], skills: [],
     currentShell: "auto", memoryEnabled: false, memoryCount: 0, memoryLastWrite: null, customCommandDefs: [], commandWizard: null, commandPickerMode: null,
     changelogImageRepo: null, hooks: [], lsp: { servers: {}, scope: "global", hasProjectDir: false },
     ...over,

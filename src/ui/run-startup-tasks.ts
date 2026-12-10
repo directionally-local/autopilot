@@ -20,12 +20,13 @@ import { join } from "node:path";
 import type { Cfg } from "../app.js";
 import type { ChatEvent } from "./view-types.js";
 import type { CustomCommand } from "../commands/types.js";
-import { BUILTIN_COMMAND_NAMES } from "../commands/builtins.js";
+import { BUILTIN_HANDLER_NAMES } from "../commands/builtins.js";
 import { loadCustomCommands } from "../commands/loader.js";
 import { MemoryManager } from "../memory/manager.js";
 import { getMemoryDb, openMemoryDb } from "../memory/db.js";
 import { resolveRepoRoot } from "../memory/repo-root.js";
 import { indexSkills, initSkillsSchema } from "../skills/index.js";
+import { listInvocableSkills, pickerSkills } from "../skills/invoke.js";
 
 import { RETENTION } from "../storage-limits.js";
 import type { HybridResult } from "../memory/schema.js";
@@ -44,6 +45,9 @@ export interface RunStartupTasksDeps {
   setKimiMdStale: (v: boolean) => void;
   customCommandsRef: React.MutableRefObject<CustomCommand[]>;
   setCustomCommandsVersion: React.Dispatch<React.SetStateAction<number>>;
+  /** Skills the `/` picker offers (ENG-520), refreshed on every startup run. */
+  skillsRef: React.MutableRefObject<{ name: string; description?: string }[]>;
+  setSkillsVersion: React.Dispatch<React.SetStateAction<number>>;
 }
 
 /** The free-tier model check runs once per process (startup tasks rerun on every config change). */
@@ -54,6 +58,7 @@ export function runStartupTasks(deps: RunStartupTasksDeps): void {
     cfg, setCfg, setEvents, mkKey,
     memoryManagerRef, sessionStartRecallRef, setKimiMdStale,
     customCommandsRef, setCustomCommandsVersion,
+    skillsRef, setSkillsVersion,
   } = deps;
 
   // An `.autopilot/` folder from an earlier version may lack its own .gitignore.
@@ -176,13 +181,23 @@ export function runStartupTasks(deps: RunStartupTasksDeps): void {
     }
   });
 
+  // Which skills `/` offers for direct invocation (ENG-520).
+  void listInvocableSkills(process.cwd())
+    .then((skills) => {
+      skillsRef.current = pickerSkills(skills);
+      setSkillsVersion((v) => v + 1);
+    })
+    .catch(() => {
+      // Listing is best effort; /skills reports the failure when asked.
+    });
+
   void loadCustomCommands(process.cwd()).then(({ commands, warnings }) => {
     customCommandsRef.current = commands;
     setCustomCommandsVersion((v) => v + 1);
     for (const w of warnings) {
       setEvents((e) => [...e, { kind: "info", key: mkKey(), text: `commands: ${w}` }]);
     }
-    const shadowed = commands.filter((c) => BUILTIN_COMMAND_NAMES.has(c.name.toLowerCase()));
+    const shadowed = commands.filter((c) => BUILTIN_HANDLER_NAMES.has(c.name.toLowerCase()));
     for (const c of shadowed) {
       setEvents((e) => [
         ...e,

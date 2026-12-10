@@ -68,9 +68,13 @@ export async function prepareTurn(opts: AgentTurnOpts): Promise<PreTurnResult> {
   // never benefit from injected skills and the embeddings round-trip dominates
   // their wall-clock time. Threshold is conservative — anything substantive
   // crosses 40 chars quickly.
+  //
+  // A skill the user invoked by name (`/<skill>`, ENG-520) also skips it: the
+  // turn already carries that skill's body, and auto-matching must not add a
+  // different skill the user did not ask for.
   const skipSkillRouting =
-    opts.intentClassification?.tier === "light" &&
-    lastUserPrompt.length < 40;
+    opts.suppressSkillRouting === true ||
+    (opts.intentClassification?.tier === "light" && lastUserPrompt.length < 40);
 
   // Session-start recall is a ONE-SHOT: the supervisor reuses the same recall
   // promise across every runAgentTurn invocation, so without this guard we
