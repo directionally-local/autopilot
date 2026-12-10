@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  clampToolResult,
   compactToFit,
   effectiveInputBudget,
   hardCompactionThreshold,
@@ -106,5 +107,23 @@ describe("context budget: a local server's reported context", () => {
     assert.equal(effectiveInputBudget("served-model"), 32768 - 16384 - 2048);
     assert.notEqual(before, effectiveInputBudget("served-model"));
     resetLocalContextForTesting();
+  });
+});
+
+
+describe("tool result clamp", () => {
+  it("leaves an ordinary result untouched", () => {
+    const small = "x".repeat(1_000);
+    assert.equal(clampToolResult(small), small);
+  });
+
+  it("keeps the head and the tail and says how to read the rest", () => {
+    const big = `${"H".repeat(200_000)}${"T".repeat(40_000)}`;
+    const out = clampToolResult(big);
+    assert.ok(out.length < big.length);
+    assert.ok(out.startsWith("H"));
+    assert.ok(out.endsWith("T".repeat(100)));
+    assert.match(out, /tool result truncated/);
+    assert.ok(out.length <= 24_000 * 4 + 400, "clamped to the token cap with room for the marker");
   });
 });

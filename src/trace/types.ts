@@ -167,7 +167,7 @@ export interface CodeModeCallPayload {
   duration_ms: number;
 }
 
-export type CompactionMethod = "compiled" | "llm" | "preflight";
+export type CompactionMethod = "compiled" | "llm" | "preflight" | "provider_rejection";
 
 export interface CompactionPayload {
   method: CompactionMethod;

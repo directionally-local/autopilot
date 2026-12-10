@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert";
 import {
+  isContextLengthError,
   isTransientModelError,
   MAX_RETRY_AFTER_MS,
   ModelHostError,
@@ -162,5 +163,25 @@ describe("free tier upstream errors in the shared policy", () => {
     e.retryMessage = "Upstream unavailable.";
     assert.strictEqual(modelRetryLine(2, 2, e), "↻ Upstream unavailable; retrying (2/2)…");
     assert.strictEqual(modelRetryLine(1, 2), "↻ The model's host had a hiccup; retrying (1/2)…");
+  });
+});
+
+
+describe("context-length rejections", () => {
+  it("recognises the provider's own wording", () => {
+    assert.equal(isContextLengthError(api("autopilot: Your input exceeds the context window of this model. Please adjust your input and try again.")), true);
+    assert.equal(isContextLengthError(api("This model's maximum context length is 128000 tokens")), true);
+    assert.equal(isContextLengthError(api("prompt is too long: 210000 tokens > 200000 maximum")), true);
+  });
+
+  it("does not mistake other failures for it", () => {
+    assert.equal(isContextLengthError(api("429 rate limit exceeded", 429)), false);
+    assert.equal(isContextLengthError(new Error("fetch failed")), false);
+    assert.equal(isContextLengthError(api("invalid api key", 401)), false);
+  });
+
+  it("stays out of the transient retry path", () => {
+    const err = api("Your input exceeds the context window of this model");
+    assert.equal(isTransientModelError(err), false);
   });
 });

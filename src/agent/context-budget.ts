@@ -171,3 +171,26 @@ export function sessionFileCompactionTarget(file: {
     },
   };
 }
+
+/** Largest single tool result kept in history, in estimated tokens. One huge
+ *  read (a generated page, a minified bundle, a dumped document) can otherwise
+ *  take the whole window by itself. Compaction cannot rescue that case: it
+ *  archives older turns and keeps the active one, and the active turn is
+ *  exactly what is too large. The provider then rejects the request, which the
+ *  user sees as "input exceeds the context window of this model". */
+export const MAX_TOOL_RESULT_TOKENS = 24_000;
+
+/** Clamp one tool result to {@link MAX_TOOL_RESULT_TOKENS}, keeping its head
+ *  and its tail (where errors and summaries live) and saying how to get the
+ *  rest. Character-based like the token estimator (≈4 chars per token). */
+export function clampToolResult(content: string): string {
+  const maxChars = MAX_TOOL_RESULT_TOKENS * 4;
+  if (content.length <= maxChars) return content;
+  const headChars = Math.floor(maxChars * 0.75);
+  const tailChars = maxChars - headChars;
+  return (
+    content.slice(0, headChars) +
+    `\n\n… [autopilot: tool result truncated: kept the first ${headChars} and last ${tailChars} of ${content.length} characters. Read a narrower range (offset/limit, head, or one section) to see the rest.] …\n\n` +
+    content.slice(-tailChars)
+  );
+}
