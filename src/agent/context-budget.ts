@@ -103,6 +103,24 @@ export class ContextBudgetError extends Error {
   }
 }
 
+/** Provider wording for "this prompt is bigger than what I serve". Routers and
+ *  OpenAI-compatible endpoints each phrase it differently, and none of them
+ *  tell us the served window up front, so the only reliable signal is the 400
+ *  that comes back after the request. */
+const CONTEXT_OVERFLOW_RE =
+  /((exceeds?|over)\s+(the\s+)?context\s+(window|length)|context\s+(window|length)\s+(is\s+)?(exceeded|too\s+(small|large))|maximum\s+context|reduce\s+the\s+length|input\s+is\s+too\s+long|prompt\s+is\s+too\s+long|too\s+many\s+tokens)/i;
+
+/** True when an API error means the prompt did not fit the model's window.
+ *  ContextBudgetError is our own pre-flight refusal and is deliberately not
+ *  matched: by the time the request runs, the prompt already passed it. */
+export function isContextWindowError(err: unknown): boolean {
+  if (err instanceof ContextBudgetError) return false;
+  const message = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  if (!message) return false;
+  // Some clients attach the provider body as JSON; the message check covers both.
+  return CONTEXT_OVERFLOW_RE.test(message);
+}
+
 /** Where compaction reads and writes durable state. Hosts persist it with
  *  their session so archived turns stay recoverable. */
 export interface CompactionTarget {

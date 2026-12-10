@@ -2,8 +2,10 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   compactToFit,
+  ContextBudgetError,
   effectiveInputBudget,
   hardCompactionThreshold,
+  isContextWindowError,
   proactiveCompactionThreshold,
   sessionFileCompactionTarget,
   softCompactionThreshold,
@@ -106,5 +108,31 @@ describe("context budget: a local server's reported context", () => {
     assert.equal(effectiveInputBudget("served-model"), 32768 - 16384 - 2048);
     assert.notEqual(before, effectiveInputBudget("served-model"));
     resetLocalContextForTesting();
+  });
+});
+
+describe("isContextWindowError", () => {
+  it("matches the over-window wordings providers send back", () => {
+    for (const message of [
+      "autopilot: Your input exceeds the context window of this model. Please adjust your input and try again.",
+      "This model's maximum context length is 131072 tokens. However, you requested 140000 tokens.",
+      "The prompt is too long for this model.",
+      "Please reduce the length of the messages.",
+      "too many tokens",
+      "input is too long",
+    ]) {
+      assert.equal(isContextWindowError(new Error(message)), true, message);
+    }
+  });
+
+  it("leaves ordinary failures alone", () => {
+    for (const message of ["rate limit reached", "invalid api key", "503 upstream unavailable", "socket hang up"]) {
+      assert.equal(isContextWindowError(new Error(message)), false, message);
+    }
+    assert.equal(isContextWindowError(undefined), false);
+  });
+
+  it("does not treat our own pre-flight refusal as a provider overflow", () => {
+    assert.equal(isContextWindowError(new ContextBudgetError(200_000, 150_000, 150_000)), false);
   });
 });

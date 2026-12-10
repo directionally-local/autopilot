@@ -37,7 +37,7 @@ import { getModelOrInfer } from "../models/registry.js";
 import { modelProfileFor } from "../models/profile.js";
 import { toolOutputCapForContextWindow } from "../tools/reducer.js";
 import { createPermissionGate } from "./permission-gate.js";
-import { compactToFit, ContextBudgetError, effectiveInputBudget, type CompactionTarget } from "./context-budget.js";
+import { compactToFit, ContextBudgetError, effectiveInputBudget, isContextWindowError, type CompactionTarget } from "./context-budget.js";
 import { withTurnDirective } from "./turn-directive.js";
 import { buildPlanReminder, withPlanReminder } from "./plan-reminder.js";
 import { classifyVerification } from "../trace/verification.js";
@@ -1213,6 +1213,10 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
     const maxModelRetries = modelRetryCount(opts.modelRetries);
     const usageBeforeCall: Usage | null = lastUsage;
     const toolsUsedBeforeCall = tr.toolsUsed.length;
+    // A router can serve a smaller window than the model advertises, so the
+    // pre-flight budget above passes and the API still rejects the prompt.
+    // One hard compaction and a resend beats failing the whole turn.
+    let contextOverflowRetried = false;
     for (let retries = 0; ; retries++) {
       // Generate the id here so the cost-debug rows can join to the request
       // log's TTFT/stream events (keyed by this requestId), retries included.
@@ -1299,6 +1303,55 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
         break;
       } catch (err) {
         if (opts.signal.aborted) throw err;
+        // Provider said the prompt does not fit. Compact to half the budget
+        // (compactToFit only drops whole turns, so aim well below the line)
+        // and resend this call once; if it still does not fit, fail as before.
+        if (!contextOverflowRetried && isContextWindowError(err) && opts.compaction) {
+          contextOverflowRetried = true;
+          const outcome = compactToFit(opts.messages, Math.max(1, Math.floor(maxPromptTokens / 2)), opts.compaction);
+          if (outcome && outcome.turnsRemoved > 0) {
+            opts.messages.splice(0, opts.messages.length, ...outcome.messages);
+            apiMessages = buildApiMessages();
+            promptTokens = estimatePromptTokens(apiMessages);
+            const info = {
+              tokensBefore: outcome.tokensBefore,
+              tokensAfter: outcome.tokensAfter,
+              turnsRemoved: outcome.turnsRemoved,
+              artifactsArchived: outcome.artifactsArchived,
+              budgetTokens: maxPromptTokens,
+            };
+            logger.warn("context:overflow_retry", {
+              sessionId: opts.sessionId,
+              ...info,
+              error: err instanceof Error ? err.message : String(err),
+            });
+            trace.emit(
+              "compaction",
+              {
+                method: "overflow-retry",
+                tokens_before: info.tokensBefore,
+                tokens_after: info.tokensAfter,
+                turns_removed: info.turnsRemoved,
+                artifacts_archived: info.artifactsArchived,
+              },
+              turnId,
+            );
+            opts.callbacks.onCompacted?.(info);
+            // Nothing from the rejected attempt may reach history.
+            content = "";
+            reasoning = "";
+            finishReason = null;
+            reasoningDetails = [];
+            toolCalls.length = 0;
+            tr.toolsUsed.length = toolsUsedBeforeCall;
+            tr.partialText = "";
+            responseMeta = undefined;
+            responseUsage = null;
+            lastUsage = usageBeforeCall;
+            liveOutputChars = 0;
+            continue;
+          }
+        }
         if (!shouldRetryModelCall(err, retries, maxModelRetries)) {
           if (retries > 0 && isTransientModelError(err)) {
             throw new ModelHostError(retries + 1, err, { freeTier: opts.providerId === DL_PROVIDER_ID });
