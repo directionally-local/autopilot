@@ -180,6 +180,20 @@ describe("context-length rejections", () => {
     assert.equal(isContextLengthError(api("invalid api key", 401)), false);
   });
 
+  it("leaves a max_tokens-too-large rejection to the provider's message", () => {
+    // vLLM: the prompt fits, the requested completion budget does not. Compacting
+    // history cannot help, and the user must see the provider's numbers.
+    assert.equal(
+      isContextLengthError(
+        api(
+          "'max_tokens' or 'max_completion_tokens' is too large: 16384. This model's maximum context length is 16384 tokens and your request has 9000 input tokens (16384 > 16384 - 9000).",
+        ),
+      ),
+      false,
+    );
+    assert.equal(isContextLengthError(api("max_tokens is too large for this model")), false);
+  });
+
   it("stays out of the transient retry path", () => {
     const err = api("Your input exceeds the context window of this model");
     assert.equal(isTransientModelError(err), false);

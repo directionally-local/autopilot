@@ -37,7 +37,7 @@ import { getModelOrInfer, noteServedContextWindow } from "../models/registry.js"
 import { modelProfileFor } from "../models/profile.js";
 import { toolOutputCapForContextWindow } from "../tools/reducer.js";
 import { createPermissionGate } from "./permission-gate.js";
-import { clampToolResult, compactToFit, ContextBudgetError, effectiveInputBudget, type CompactionTarget } from "./context-budget.js";
+import { clampToolResult, compactToFit, ContextBudgetError, effectiveInputBudget, spillToolResult, type CompactionTarget } from "./context-budget.js";
 import { withTurnDirective } from "./turn-directive.js";
 import { buildPlanReminder, withPlanReminder } from "./plan-reminder.js";
 import { classifyVerification } from "../trace/verification.js";
@@ -2059,7 +2059,12 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
       }
       // One result per call: a late result after an interrupt replaces the
       // "(stopped)" placeholder instead of becoming a second result.
-      const placed = recordToolResult(opts.messages, { role: "tool", tool_call_id: result.tool_call_id, content: clampToolResult(sanitizeString(result.content)), name: result.name });
+      const placed = recordToolResult(opts.messages, {
+        role: "tool",
+        tool_call_id: result.tool_call_id,
+        content: clampToolResult(sanitizeString(result.content), (text) => spillToolResult(opts.sessionId ?? "unnamed", result.tool_call_id, text)),
+        name: result.name,
+      });
       if (placed !== "appended") logger.info("history:late_tool_result", { sessionId: opts.sessionId, toolCallId: result.tool_call_id, placed });
       transcript?.appendToolResult({ tool_call_id: result.tool_call_id, content: sanitizeString(result.content), ok: result.ok });
       opts.callbacks.onToolResult?.(result);

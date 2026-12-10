@@ -65,9 +65,20 @@ const PERMANENT =
 const CONTEXT_LENGTH =
   /context[_ ]?(?:length|window)|maximum context|too many tokens|prompt is too long|tokens? exceeds?|input (?:is too|exceeds?)[^.]{0,40}(?:long|large|window)/i;
 
+/**
+ * The provider refused the *requested output size*, not the prompt: the caller
+ * asked for more completion tokens than the window leaves room for. The message
+ * mentions the context window too ("max_tokens ... is too large: 16384. This
+ * model's maximum context length is 16384 tokens"), but compacting history
+ * cannot help; the request itself was small. Surfacing the provider's message
+ * (or clamping max_tokens) is the fix, so this must not start a recovery.
+ */
+const OUTPUT_CAP_REJECTION = /max_(?:completion_)?tokens\b[\s\S]{0,40}?too large/i;
+
 /** Whether `err` is a provider rejection caused by the size of the prompt. */
 export function isContextLengthError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
+  if (OUTPUT_CAP_REJECTION.test(err.message)) return false;
   return CONTEXT_LENGTH.test(err.message);
 }
 

@@ -124,6 +124,37 @@ describe("tool result clamp", () => {
     assert.ok(out.startsWith("H"));
     assert.ok(out.endsWith("T".repeat(100)));
     assert.match(out, /tool result truncated/);
+    assert.match(out, /Read a narrower range/);
     assert.ok(out.length <= 24_000 * 4 + 400, "clamped to the token cap with room for the marker");
+  });
+
+  it("spills the full result to a file and names its path", async () => {
+    const { spillToolResult } = await import("./context-budget.js");
+    const { mkdtemp, readFile, rm } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const stateHome = await mkdtemp(join(tmpdir(), "autopilot-spill-"));
+    const saved = process.env.XDG_STATE_HOME;
+    process.env.XDG_STATE_HOME = stateHome;
+    try {
+      const big = `${"H".repeat(200_000)}${"T".repeat(40_000)}`;
+      const out = clampToolResult(big, (text) => spillToolResult("session-1", "call/1", text));
+      assert.match(out, /tool result truncated/);
+      const path = /saved at (.+?); read it with the read tool/.exec(out)?.[1];
+      assert.ok(path, out);
+      assert.ok(path!.startsWith(stateHome), path);
+      assert.equal(await readFile(path!, "utf8"), big);
+    } finally {
+      if (saved === undefined) delete process.env.XDG_STATE_HOME;
+      else process.env.XDG_STATE_HOME = saved;
+      await rm(stateHome, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to truncation when the spill cannot be written", () => {
+    const big = `${"H".repeat(200_000)}${"T".repeat(40_000)}`;
+    const out = clampToolResult(big, () => null);
+    assert.match(out, /tool result truncated/);
+    assert.match(out, /Read a narrower range/);
   });
 });
