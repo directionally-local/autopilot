@@ -67,6 +67,16 @@ Tests never touch the real home. scripts/test-setup.mjs is loaded with `--import
 - **Reserve `feat:` for user-visible features.** Internal work uses `refactor:`, `test:`, `docs:`, `ci:`, `build:`, or `chore:` — release-please hides those and they do not bump the version. `fix:` and `perf:` bump patch; `feat:` bumps minor. A change that only reorganizes code, adds tests, or updates docs is not a feature.
 - Never commit secrets or user state. .autopilot/, .kimiflare/, ~, .config/, sessions/, and coverage output are ignored. User-level directories come only from src/util/app-dirs.ts (`~/.config/autopilot`, `~/.local/share/autopilot`, `~/.local/state/autopilot`, project `.autopilot/`); never build a `kimiflare` path elsewhere. Legacy kimiflare directories are moved there once at startup and left as symlinks; project `.kimiflare/` is only read.
 
+## Headless (`autopilot -p`) runs
+
+- Run only the tests a change touches: `npm run test:file -- <files>` (it loads `scripts/test-setup.mjs`, which keeps every test's HOME/XDG/AUTOPILOT paths in a temp root). `npm test` runs the full ~3.6k-test suite (about 2 min on Node 24, ~10 min on Node 22); use it only when the change is broad or the brief asks for it.
+- The no-progress guardrail stops a headless run after roughly 13 minutes or too many turns (exit 45). Keep diffs small, commit as you go, and do not fight the guardrail by retrying the same step.
+- `tsx` never typechecks. An implicit `any` in a test callback (TS7006) can pass every test and still fail `npm run typecheck`; run the typecheck before reporting done.
+- Do not copy masking placeholders such as `<redacted>` into source or fixtures. Use an obvious dummy value, or the real fixture pattern the neighbouring tests use.
+- A test must assert something. A test that passes without an assertion is not a test.
+- Never hide a failing command behind a pipe: `cmd | tail` reports `tail`'s exit code, not `cmd`'s. Read exit codes directly.
+- Never push, merge, tag or publish from a headless run; the engineer reviews the diff and runs the git steps.
+
 ## Context file behavior
 
 /init creates AGENTS.md when no supported project context file exists. It refreshes an existing AGENTS.md first, or otherwise preserves and refreshes legacy KIMI.md, KIMIFLARE.md, or AGENT.md in place. The system prompt loads AGENTS.md before those legacy names, then other agents' instruction files in the precedence documented in src/import/instructions.ts. Keep this file focused on stable project facts and actionable conventions; verify claims against the source when they may have changed.
