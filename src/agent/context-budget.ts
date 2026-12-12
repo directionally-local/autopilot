@@ -1,4 +1,8 @@
+import { mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
 import type { ChatMessage } from "./messages.js";
+import { stateDir } from "../util/app-dirs.js";
 import { getModelOrInfer } from "../models/registry.js";
 import { capOutputTokens, servedContextLength } from "../models/local-context.js";
 import { compactMessagesViaArtifacts, estimatePromptTokens } from "./artifact-compaction.js";
@@ -170,4 +174,85 @@ export function sessionFileCompactionTarget(file: {
       if (store) file.artifactStore = serializeArtifactStore(store);
     },
   };
+}
+
+/** Largest single tool result kept in history, in estimated tokens. One huge
+ *  read (a generated page, a minified bundle, a dumped document) can otherwise
+ *  take the whole window by itself. Compaction cannot rescue that case: it
+ *  archives older turns and keeps the active one, and the active turn is
+ *  exactly what is too large. The provider then rejects the request, which the
+ *  user sees as "input exceeds the context window of this model". */
+export const MAX_TOOL_RESULT_TOKENS = 24_000;
+
+/** How many spilled results one session keeps on disk before the oldest go. */
+const TOOL_RESULT_SPILL_KEEP = 20;
+
+function safeSegment(text: string): string {
+  return text.replace(/[^A-Za-z0-9._-]/g, "-").replace(/^-+|-+$/g, "").slice(0, 80) || "result";
+}
+
+/** Keep a bounded number of spills per session: newer results matter more. */
+function pruneSpills(dir: string): void {
+  try {
+    const entries = readdirSync(dir)
+      .map((name) => {
+        const path = join(dir, name);
+        try {
+          return { path, mtime: statSync(path).mtimeMs };
+        } catch {
+          return null;
+        }
+      })
+      .filter((e): e is { path: string; mtime: number } => e !== null)
+      .sort((a, b) => b.mtime - a.mtime);
+    for (const entry of entries.slice(TOOL_RESULT_SPILL_KEEP)) {
+      try {
+        unlinkSync(entry.path);
+      } catch {
+        /* already gone */
+      }
+    }
+  } catch {
+    /* pruning is best-effort */
+  }
+}
+
+/**
+ * Write one oversize tool result to disk so the model can still read the part
+ * that did not fit in history, and return the absolute path to name in the
+ * clamped result. Returns null when it cannot be written (the clamp then only
+ * says the rest was dropped); never throws.
+ */
+export function spillToolResult(sessionId: string, toolCallId: string, content: string): string | null {
+  try {
+    const dir = join(stateDir(), "tool-results", safeSegment(sessionId));
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const file = join(dir, `${Date.now()}-${safeSegment(toolCallId)}-${randomUUID().slice(0, 8)}.txt`);
+    writeFileSync(file, content, { mode: 0o600 });
+    pruneSpills(dir);
+    return file;
+  } catch {
+    return null;
+  }
+}
+
+/** Clamp one tool result to {@link MAX_TOOL_RESULT_TOKENS}, keeping its head
+ *  and its tail (where errors and summaries live) and saying how to get the
+ *  rest. Character-based like the token estimator (≈4 chars per token).
+ *  `spill` is offered the full text so it can be saved somewhere the model can
+ *  still read it; without a spill, the result is only truncated. */
+export function clampToolResult(content: string, spill?: (text: string) => string | null): string {
+  const maxChars = MAX_TOOL_RESULT_TOKENS * 4;
+  if (content.length <= maxChars) return content;
+  const headChars = Math.floor(maxChars * 0.75);
+  const tailChars = maxChars - headChars;
+  const saved = spill?.(content) ?? null;
+  const where = saved
+    ? `The full result is saved at ${saved}; read it with the read tool (offset/limit) or grep/sed.`
+    : "Read a narrower range (offset/limit, head, or one section) to see the rest.";
+  return (
+    content.slice(0, headChars) +
+    `\n\n… [autopilot: tool result truncated: kept the first ${headChars} and last ${tailChars} of ${content.length} characters. ${where}] …\n\n` +
+    content.slice(-tailChars)
+  );
 }

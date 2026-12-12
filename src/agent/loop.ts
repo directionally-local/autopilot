@@ -33,11 +33,11 @@ import { logger } from "../util/logger.js";
 import { prepareTurn } from "./pre-turn.js";
 import type { SemanticSkillRoutingResult } from "../skills/types.js";
 import type { SqliteDatabase } from "../util/sqlite.js";
-import { getModelOrInfer } from "../models/registry.js";
+import { getModelOrInfer, noteServedContextWindow } from "../models/registry.js";
 import { modelProfileFor } from "../models/profile.js";
 import { toolOutputCapForContextWindow } from "../tools/reducer.js";
 import { createPermissionGate } from "./permission-gate.js";
-import { compactToFit, ContextBudgetError, effectiveInputBudget, type CompactionTarget } from "./context-budget.js";
+import { clampToolResult, compactToFit, ContextBudgetError, effectiveInputBudget, spillToolResult, type CompactionTarget } from "./context-budget.js";
 import { withTurnDirective } from "./turn-directive.js";
 import { buildPlanReminder, withPlanReminder } from "./plan-reminder.js";
 import { classifyVerification } from "../trace/verification.js";
@@ -51,7 +51,7 @@ import type { TraceRecorder } from "../trace/recorder.js";
 import type { TurnEndReason } from "../trace/types.js";
 import { readEnv } from "../util/env.js";
 import type { GithubAccessAsker } from "../github-access.js";
-import { isTransientModelError, ModelHostError, modelRetryCount, modelRetryDelay, modelRetryLine, retryAfterOf, shouldRetryModelCall, type ModelRetryInfo } from "./model-retry.js";
+import { isContextLengthError, isTransientModelError, ModelHostError, modelRetryCount, modelRetryDelay, modelRetryLine, retryAfterOf, shouldRetryModelCall, type ModelRetryInfo } from "./model-retry.js";
 import { DL_PROVIDER_ID } from "../providers/directionally-local.js";
 
 const shouldStripReasoning = createReasoningStripGate();
@@ -1211,6 +1211,8 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
     // attempt reaches history: the assistant message is built only after a
     // stream completes, and tool calls only run once it has.
     const maxModelRetries = modelRetryCount(opts.modelRetries);
+    // One hard-compaction recovery per turn, after the provider refuses the prompt size.
+    let contextRecovered = false;
     const usageBeforeCall: Usage | null = lastUsage;
     const toolsUsedBeforeCall = tr.toolsUsed.length;
     for (let retries = 0; ; retries++) {
@@ -1299,6 +1301,60 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
         break;
       } catch (err) {
         if (opts.signal.aborted) throw err;
+        // The window the provider actually serves can be smaller than the one it
+        // advertises: a router in front of many models reports the largest, and a
+        // proxied model rejects at its own limit. The preflight estimate passes,
+        // the provider refuses the request, and the turn dies with "input exceeds
+        // the context window". Learn the observed limit, compact hard once, and
+        // send the same request again: nothing ran yet, so no tool repeats.
+        if (!contextRecovered && isContextLengthError(err) && opts.compaction) {
+          contextRecovered = true;
+          const observed = Math.max(4_000, promptTokens);
+          noteServedContextWindow(opts.model, observed);
+          const target = Math.max(4_000, Math.min(Math.floor(maxPromptTokens / 2), Math.floor(observed / 2)));
+          const outcome = compactToFit(opts.messages, target, opts.compaction);
+          if (outcome) {
+            opts.messages.splice(0, opts.messages.length, ...outcome.messages);
+            apiMessages = buildApiMessages();
+            logger.warn("context:compacted_after_rejection", {
+              sessionId: opts.sessionId,
+              observedPromptTokens: observed,
+              budgetTokens: target,
+              turnsRemoved: outcome.turnsRemoved,
+            });
+            trace.emit(
+              "compaction",
+              {
+                method: "provider_rejection",
+                tokens_before: outcome.tokensBefore,
+                tokens_after: outcome.tokensAfter,
+                turns_removed: outcome.turnsRemoved,
+                artifacts_archived: outcome.artifactsArchived,
+              },
+              turnId,
+            );
+            opts.callbacks.onCompacted?.({
+              tokensBefore: outcome.tokensBefore,
+              tokensAfter: outcome.tokensAfter,
+              turnsRemoved: outcome.turnsRemoved,
+              artifactsArchived: outcome.artifactsArchived,
+              budgetTokens: target,
+            });
+            content = "";
+            reasoning = "";
+            finishReason = null;
+            reasoningDetails = [];
+            toolCalls.length = 0;
+            tr.toolsUsed.length = toolsUsedBeforeCall;
+            tr.partialText = "";
+            responseMeta = undefined;
+            responseUsage = null;
+            lastUsage = usageBeforeCall;
+            liveOutputChars = 0;
+            retries -= 1; // a recovery is not one of the transient retries
+            continue;
+          }
+        }
         if (!shouldRetryModelCall(err, retries, maxModelRetries)) {
           if (retries > 0 && isTransientModelError(err)) {
             throw new ModelHostError(retries + 1, err, { freeTier: opts.providerId === DL_PROVIDER_ID });
@@ -2003,7 +2059,12 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
       }
       // One result per call: a late result after an interrupt replaces the
       // "(stopped)" placeholder instead of becoming a second result.
-      const placed = recordToolResult(opts.messages, { role: "tool", tool_call_id: result.tool_call_id, content: sanitizeString(result.content), name: result.name });
+      const placed = recordToolResult(opts.messages, {
+        role: "tool",
+        tool_call_id: result.tool_call_id,
+        content: clampToolResult(sanitizeString(result.content), (text) => spillToolResult(opts.sessionId ?? "unnamed", result.tool_call_id, text)),
+        name: result.name,
+      });
       if (placed !== "appended") logger.info("history:late_tool_result", { sessionId: opts.sessionId, toolCallId: result.tool_call_id, placed });
       transcript?.appendToolResult({ tool_call_id: result.tool_call_id, content: sanitizeString(result.content), ok: result.ok });
       opts.callbacks.onToolResult?.(result);

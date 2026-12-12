@@ -55,6 +55,33 @@ export function parseRetryAfter(value: string | number | null | undefined, now =
 const PERMANENT =
   /\b(?:quota|insufficient[_ ]?(?:quota|funds|credits?)|out of credits?|billing|payment required|credit balance|invalid[_ ]?(?:api[_ ]?)?key|incorrect api key|unauthori[sz]ed|authentication|forbidden|permission denied|invalid[_ ]request|context[_ ]?(?:length|window)|maximum context|too many tokens|prompt is too long|tokens? exceeds?|content[_ ]?(?:policy|filter|management)|moderation|flagged|safety system|responsible ai|not allowed)/i;
 
+/**
+ * A prompt the provider refused for size: input + reserved output no longer
+ * fit the window it serves. Never transient, but recoverable once the session
+ * is compacted (the agent loop compacts hard and retries the same request
+ * once). Distinct from {@link isTransientModelError}, which must stay false
+ * for these.
+ */
+const CONTEXT_LENGTH =
+  /context[_ ]?(?:length|window)|maximum context|too many tokens|prompt is too long|tokens? exceeds?|input (?:is too|exceeds?)[^.]{0,40}(?:long|large|window)/i;
+
+/**
+ * The provider refused the *requested output size*, not the prompt: the caller
+ * asked for more completion tokens than the window leaves room for. The message
+ * mentions the context window too ("max_tokens ... is too large: 16384. This
+ * model's maximum context length is 16384 tokens"), but compacting history
+ * cannot help; the request itself was small. Surfacing the provider's message
+ * (or clamping max_tokens) is the fix, so this must not start a recovery.
+ */
+const OUTPUT_CAP_REJECTION = /max_(?:completion_)?tokens\b[\s\S]{0,40}?too large/i;
+
+/** Whether `err` is a provider rejection caused by the size of the prompt. */
+export function isContextLengthError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if (OUTPUT_CAP_REJECTION.test(err.message)) return false;
+  return CONTEXT_LENGTH.test(err.message);
+}
+
 /** Network-level failures by message or error code (fetch/undici/socket). */
 const NETWORK =
   /\b(?:ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EPIPE|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|UND_ERR_\w+)\b|socket hang up|fetch failed|terminated|other side closed|premature close|network error|connection (?:reset|closed|dropped|error)/i;
