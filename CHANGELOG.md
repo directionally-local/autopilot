@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.38.1](https://github.com/directionally-local/autopilot/compare/v3.38.0...v3.38.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **context:** recover from provider context-window rejections (ENG-537) ([#1357](https://github.com/directionally-local/autopilot/issues/1357)) ([12c79c6](https://github.com/directionally-local/autopilot/commit/12c79c680f62a70737bdb0e849d4eb68047e66ad))
+
 ## [3.38.0](https://github.com/directionally-local/autopilot/compare/v3.37.5...v3.38.0) (2026-12-10)
 
 
