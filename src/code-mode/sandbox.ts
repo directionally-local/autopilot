@@ -119,7 +119,8 @@ const resolveOwnTypescript: TypescriptResolver = async () => {
  * absent, transpileCode uses the regex fallback instead (ENG-419).
  *
  * The resolver is a parameter so the regression test can stand in for an
- * install without TypeScript; nothing else passes one.
+ * install without TypeScript (a dev checkout has one, the published package
+ * does not); nothing else passes one.
  */
 export async function loadTypescript(
   resolve: TypescriptResolver = resolveOwnTypescript,
@@ -168,31 +169,19 @@ export function stripTypesQuietly(strip: StripTypes, code: string): string {
   }
 }
 
-export interface TranspileCodeOptions {
-  /** Use Node's built-in type stripper when available (default true). */
-  useBuiltin?: boolean;
-  /** Where to load TypeScript from (default: Autopilot's own install). */
-  loadTs?: () => Promise<typeof import("typescript") | null>;
-}
-
-export async function transpileCode(
-  code: string,
-  opts: TranspileCodeOptions = {},
-): Promise<{ js: string; warnings: string[] }> {
-  const { useBuiltin = true, loadTs = loadTypescript } = opts;
+/** Model-written TypeScript as plain JavaScript: Node's stripper, else TypeScript, else the regex fallback. */
+export async function transpileCode(code: string): Promise<{ js: string; warnings: string[] }> {
   // Node's built-in type stripper (22.13+): reliable, and no 23 MB
   // typescript dependency in the package. "transform" also handles enums.
-  if (useBuiltin) {
-    const builtin = (await import("node:module")) as { stripTypeScriptTypes?: StripTypes };
-    if (typeof builtin.stripTypeScriptTypes === "function") {
-      try {
-        return { js: stripTypesQuietly(builtin.stripTypeScriptTypes, code), warnings: [] };
-      } catch {
-        // unsupported syntax for the built-in: try typescript, then the regex fallback
-      }
+  const builtin = (await import("node:module")) as { stripTypeScriptTypes?: StripTypes };
+  if (typeof builtin.stripTypeScriptTypes === "function") {
+    try {
+      return { js: stripTypesQuietly(builtin.stripTypeScriptTypes, code), warnings: [] };
+    } catch {
+      // unsupported syntax for the built-in: try typescript, then the regex fallback
     }
   }
-  const ts = await loadTs();
+  const ts = await loadTypescript();
   if (ts) {
     const result = ts.transpileModule(code, {
       compilerOptions: {
