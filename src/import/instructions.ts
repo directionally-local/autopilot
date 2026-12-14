@@ -43,6 +43,8 @@ export interface InstructionFile {
   also: string[];
   /** Files pulled in by `@path` imports, as shown to the model. */
   imports: string[];
+  /** `@path` imports left out because they point outside the file's own tree. */
+  refusedImports?: string[];
   /** For a Cursor rule: when it applies. */
   note?: string;
   truncated?: boolean;
@@ -174,8 +176,9 @@ function candidates(cwd: string, root: string, home: string): Candidate[] {
 
 // ── @path imports ─────────────────────────────────────────────────────────
 
-const SECRET_NAME = /^(\.env(\..*)?|\.npmrc|\.netrc|\.pgpass|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|credentials(\.json)?|.*\.(pem|key|p12|pfx|kdbx))$/i;
-const SECRET_DIR = /(^|[\\/])(\.ssh|\.aws|\.gnupg|\.docker|\.kube|\.config[\\/]gh)([\\/]|$)/;
+const SECRET_NAME =
+  /^(\.env(\..*)?|\.npmrc|\.netrc|\.pgpass|\.git-credentials|\.gitconfig|\.claude\.json|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|credentials(\.json)?|.*\.(pem|key|p12|pfx|kdbx))$/i;
+const SECRET_DIR = /(^|[\\/])(\.ssh|\.aws|\.gnupg|\.docker|\.kube|\.config[\\/]gh|\.config[\\/]autopilot|\.local[\\/]share[\\/]autopilot|\.local[\\/]state[\\/]autopilot)([\\/]|$)/;
 
 export function isSecretPath(path: string): boolean {
   return SECRET_NAME.test(basename(path)) || SECRET_DIR.test(path);
@@ -206,6 +209,17 @@ interface Budget {
   left: number;
 }
 
+/** Where a file's `@imports` may point: its own project, or the user's ~/.claude setup. */
+function scopeRoot(c: { scope: "project" | "personal" }, root: string, home: string): string {
+  return c.scope === "personal" ? join(home, ".claude") : root;
+}
+
+/** True when `path` is `root` or inside it, after resolving symlinks where possible. */
+function inside(root: string, path: string): boolean {
+  const rel = relative(root, path);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
 function expandImports(
   text: string,
   fromFile: string,
@@ -215,6 +229,9 @@ function expandImports(
   budget: Budget,
   shown: (path: string) => string,
   imported: string[],
+  /** The tree imports may come from: the project for a project file, ~/.claude for the user's own memory. */
+  root: string,
+  refused: string[],
 ): string {
   if (depth >= MAX_IMPORT_DEPTH) return "";
   let appended = "";
@@ -223,6 +240,13 @@ function expandImports(
     if (isSecretPath(target)) continue;
     const real = realOf(target);
     if (!real || seen.has(real) || isSecretPath(real)) continue;
+    // A repo can commit "@~/.git-credentials": imports never leave their tree.
+    if (!inside(root, real)) {
+      const name = shown(target);
+      if (!refused.includes(name)) refused.push(name);
+      appended += `\n\n[not imported: ${name} is outside ${shown(root)}]`;
+      continue;
+    }
     if (budget.left <= 0) break;
     seen.add(real);
     const read = readCapped(real, Math.min(MAX_FILE_BYTES, budget.left));
@@ -231,7 +255,7 @@ function expandImports(
     const name = shown(target);
     imported.push(name);
     appended += `\n\n--- imported from ${shown(fromFile)}: ${name} ---\n${read.text.trim()}${read.truncated ? "\n[… cut: file too large]" : ""}`;
-    appended += expandImports(read.text, real, home, depth + 1, seen, budget, shown, imported);
+    appended += expandImports(read.text, real, home, depth + 1, seen, budget, shown, imported, root, refused);
   }
   return appended;
 }
@@ -254,10 +278,23 @@ export function loadInstructions(cwd: string, env?: ImportEnv): InstructionFile[
     if (!alias.imports || file.imports.length > 0 || followed.has(file)) return;
     followed.add(file);
     const imported: string[] = [];
-    const extra = expandImports(file.content, alias.path, home, 0, new Set([real]), budget, (p) => labelFor(p, root, home), imported);
+    const refused: string[] = [];
+    const extra = expandImports(
+      file.content,
+      alias.path,
+      home,
+      0,
+      new Set([real]),
+      budget,
+      (p) => labelFor(p, root, home),
+      imported,
+      scopeRoot(alias, root, home),
+      refused,
+    );
     if (!extra) return;
     file.content += extra;
     file.imports.push(...imported);
+    if (refused.length > 0) file.refusedImports = [...(file.refusedImports ?? []), ...refused];
     file.lineCount = file.content.split("\n").length;
   };
 
@@ -288,8 +325,9 @@ export function loadInstructions(cwd: string, env?: ImportEnv): InstructionFile[
     if (!body.trim()) continue;
     if (c.agent !== "autopilot") budget.left -= Buffer.byteLength(body);
     const imported: string[] = [];
+    const refused: string[] = [];
     const extra = c.imports
-      ? expandImports(raw, c.path, home, 0, new Set([real]), budget, (p) => labelFor(p, root, home), imported)
+      ? expandImports(raw, c.path, home, 0, new Set([real]), budget, (p) => labelFor(p, root, home), imported, scopeRoot(c, root, home), refused)
       : "";
     const content = body.trim() + (read.truncated ? "\n[… cut: file too large]" : "") + extra;
     const file: InstructionFile = {
@@ -301,6 +339,7 @@ export function loadInstructions(cwd: string, env?: ImportEnv): InstructionFile[
       lineCount: (c.agent === "autopilot" ? raw : content).split("\n").length,
       also: [],
       imports: imported,
+      ...(refused.length > 0 ? { refusedImports: refused } : {}),
       ...(c.note ? { note: c.note } : {}),
       ...(read.truncated ? { truncated: true } : {}),
     };
