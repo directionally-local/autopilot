@@ -8,6 +8,7 @@ import {
   resolveNetworkTarget,
 } from "../util/network-target.js";
 import { assertSafeRuntimeForUntrustedFetch } from "../util/runtime-advisory.js";
+import { secretSendRefusal } from "../util/secret-guard.js";
 import type { ToolSpec, ToolOutput, ToolContext } from "./registry.js";
 
 interface Args {
@@ -38,6 +39,8 @@ export const webFetchTool: ToolSpec<Args> = {
   permissionTarget: (args) => networkPermissionTarget(args.url),
   render: (args) => ({ title: `GET ${args.url ?? ""}` }),
   async run(args, ctx): Promise<ToolOutput> {
+    const refusal = secretSendRefusal(args.url);
+    if (refusal) throw new Error(refusal);
     // fetch() decodes a Brotli response from whatever server this URL names.
     assertSafeRuntimeForUntrustedFetch("web_fetch");
     const controller = new AbortController();

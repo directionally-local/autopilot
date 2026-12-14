@@ -4,6 +4,7 @@ import { readFile, stat } from "node:fs/promises";
 import type { ToolSpec, ToolOutput } from "./registry.js";
 import { resolvePath } from "../util/paths.js";
 import { readsCredentials, sensitiveSearchRootReason } from "../util/sensitive-paths.js";
+import { secretListRefusal } from "../util/secret-guard.js";
 import { glob } from "../util/glob.js";
 
 const pExecFile = promisify(execFile);
@@ -89,6 +90,8 @@ export const grepTool: ToolSpec<Args> = {
   async run(args, ctx) {
     if (ctx.signal?.aborted) throw new DOMException("aborted", "AbortError");
     const root = args.path ? resolvePath(ctx.cwd, args.path) : ctx.cwd;
+    const refusal = secretListRefusal(root, ctx.cwd);
+    if (refusal) throw new Error(refusal);
     const mode = args.output_mode ?? "content";
     if (await hasRipgrep()) return runRipgrep(args, root, mode, ctx.signal);
     return runJsFallback(args, root, mode, ctx.signal);

@@ -2,6 +2,7 @@ import type { ToolContext, ToolSpec } from "./registry.js";
 import { JobManager, type JobRecord, type JobStatus } from "../jobs/manager.js";
 import { getShellCommand } from "./bash.js";
 import { previewCommand } from "../util/command-preview.js";
+import { commandReadsSecret } from "../util/secret-guard.js";
 
 interface StartArgs {
   command: string;
@@ -106,6 +107,8 @@ export const jobStartTool: ToolSpec<StartArgs> = {
   needsPermission: true,
   render: (args) => ({ title: formatJobStartTitle(String(args.command ?? "")) }),
   async run(args, ctx) {
+    const refusal = commandReadsSecret(args.command, ctx.cwd);
+    if (refusal) throw new Error(refusal);
     const shell = getShellCommand(ctx.shell);
     const record = withJobs(ctx, (jobs) => jobs.start({
       command: args.command,

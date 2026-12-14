@@ -4,6 +4,7 @@ import { createInterface } from "node:readline";
 import type { ToolSpec } from "./registry.js";
 import { resolvePath, collapsePath } from "../util/paths.js";
 import { readsCredentials, sensitivePathReason } from "../util/sensitive-paths.js";
+import { secretReadRefusal } from "../util/secret-guard.js";
 import { lockKeyFor, withFileLock } from "../util/file-lock.js";
 import { sha256, sha256File } from "./file-version.js";
 
@@ -109,6 +110,8 @@ export const readTool: ToolSpec<Args> = {
   async run(args, ctx) {
     if (aborted(ctx.signal)) throw abortError();
     const abs = resolvePath(ctx.cwd, args.path);
+    const refusal = secretReadRefusal(abs, ctx.cwd);
+    if (refusal) throw new Error(refusal);
     return withFileLock(abs, async () => {
       const key = await lockKeyFor(abs);
       const st = await stat(abs);
