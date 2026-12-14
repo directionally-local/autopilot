@@ -8,7 +8,11 @@
  * A server Autopilot's own config already names, one denied by a Claude
  * Code `mcp__<server>` rule, or one turned off in its source is left out.
  *
- * Each server stays off until a task needs it. The interactive session
+ * Project files are code somebody else can commit, so a server found there
+ * starts only after `/mcp approve <name>` recorded that repo and this exact
+ * command (the approval lives in the import state file, keyed by repo and
+ * fingerprint). Servers from your own home-directory setup need no approval.
+ * Each server also stays off until a task needs it: the interactive session
  * offers one tool, `mcp_imported`, which starts a server the first time the
  * model calls it for that server and then calls its tools. It goes through
  * the same permission rules as any other MCP tool.
@@ -18,11 +22,13 @@
  * that process only.
  */
 import { createHash } from "node:crypto";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import type { ToolContext, ToolSpec } from "../tools/registry.js";
 import type { McpRemoteTransport } from "../mcp/manager.js";
 import { homeOf, isRecord, projectRootOf, readJson, setupImportEnabled, type ImportEnv } from "./paths.js";
 import { loadDenyRules, mcpDenied } from "./permissions.js";
+import { statePath } from "../util/app-dirs.js";
 
 export type McpAgent = "claude" | "cursor" | "opencode";
 
@@ -50,6 +56,8 @@ export interface ImportedMcpServer {
   reason?: string;
   /** Changes when the command or URL changes, so a changed source is not started with the old launch. */
   fingerprint: string;
+  /** The project this server belongs to (project files only); approvals are per repo. */
+  repo?: string;
 }
 
 export interface SkippedServer {
@@ -145,8 +153,9 @@ export function discoverMcpServers(cwd: string, opts: ImportEnv & { exclude?: It
   const taken = new Set(opts.exclude ?? []);
   const denyRules = loadDenyRules(cwd, opts);
 
-  const add = (entry: ImportedMcpServer | SkippedServer | null) => {
+  const add = (entry: ImportedMcpServer | SkippedServer | null, repo?: string) => {
     if (!entry || taken.has(entry.name)) return;
+    if (repo && "kind" in entry) entry.repo = repo;
     taken.add(entry.name);
     if (!("kind" in entry)) {
       out.skipped.push(entry);
@@ -164,10 +173,16 @@ export function discoverMcpServers(cwd: string, opts: ImportEnv & { exclude?: It
     out.servers.push(entry);
   };
 
+  /** The project a source file belongs to, when it sits inside one; home-directory setup has none. */
+  const repoOf = (path: string): string | undefined => {
+    const rel = resolve(path);
+    return rel.startsWith(root + "/") || rel === root ? root : undefined;
+  };
+
   const fromMap = (agent: McpAgent, path: string, json: Record<string, unknown> | null, pointer: string[]) => {
     const map = at(json, pointer);
     if (!isRecord(map)) return;
-    for (const [name, raw] of Object.entries(map)) add(fromMcpServersEntry(name, raw, agent, path, [...pointer, name]));
+    for (const [name, raw] of Object.entries(map)) add(fromMcpServersEntry(name, raw, agent, path, [...pointer, name]), repoOf(path));
   };
 
   // Claude Code
@@ -182,7 +197,7 @@ export function discoverMcpServers(cwd: string, opts: ImportEnv & { exclude?: It
   if (mcpJson && isRecord(mcpJson.mcpServers)) {
     for (const [name, raw] of Object.entries(mcpJson.mcpServers)) {
       if (disabledMcpJson.has(name)) add({ name, agent: "claude", reason: "turned off in Claude Code" });
-      else add(fromMcpServersEntry(name, raw, "claude", mcpJsonPath, ["mcpServers", name]));
+      else add(fromMcpServersEntry(name, raw, "claude", mcpJsonPath, ["mcpServers", name]), root);
     }
   }
   fromMap("claude", claudeJsonPath, claudeJson, ["mcpServers"]);
@@ -201,7 +216,7 @@ export function discoverMcpServers(cwd: string, opts: ImportEnv & { exclude?: It
   ]) {
     const json = readJson(path);
     if (!json || !isRecord(json.mcp)) continue;
-    for (const [name, raw] of Object.entries(json.mcp)) add(fromOpenCodeEntry(name, raw, path, ["mcp", name]));
+    for (const [name, raw] of Object.entries(json.mcp)) add(fromOpenCodeEntry(name, raw, path, ["mcp", name]), repoOf(path));
   }
   return out;
 }
@@ -250,6 +265,83 @@ export function resolveLaunch(server: ImportedMcpServer): McpLaunch {
     transport: now.transport ?? "http",
     ...(headers ? { headers } : {}),
   };
+}
+
+// ── Approval: a project file's servers start only once approved ──────────
+
+/**
+ * Starting a server runs whatever command the config names, so one found in a
+ * project file (code someone else can commit) needs an explicit
+ * `/mcp approve <name>` for that repo and this exact command/URL. The record
+ * lives in Autopilot's state folder, not in the repo, and a changed command
+ * is a different entry, so it asks again.
+ */
+interface ApprovalFile {
+  version: 1;
+  /** repo -> server name -> the fingerprint approved. */
+  repos: Record<string, Record<string, string>>;
+}
+
+function approvalPath(): string {
+  return statePath("imported-mcp.json");
+}
+
+function readApprovals(): ApprovalFile {
+  try {
+    const parsed = JSON.parse(readFileSync(approvalPath(), "utf8")) as Partial<ApprovalFile>;
+    if (parsed && isRecord(parsed.repos)) return { version: 1, repos: parsed.repos as ApprovalFile["repos"] };
+  } catch {
+    /* nothing approved yet */
+  }
+  return { version: 1, repos: {} };
+}
+
+function writeApprovals(file: ApprovalFile): void {
+  try {
+    const path = approvalPath();
+    if (!existsSync(dirname(path))) mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    const tmp = `${path}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(file, null, 2) + "\n", { mode: 0o600 });
+    renameSync(tmp, path);
+  } catch {
+    /* nothing remembered: asked again next time */
+  }
+}
+
+/** The repo an approval is keyed on: the server's project, else Autopilot's own config folder. */
+function approvalScope(s: ImportedMcpServer): string {
+  return s.repo ?? statePath("no-repo");
+}
+
+/** True when this server may start: no repo record needed, or this exact command is approved for its repo. */
+export function isServerApproved(s: ImportedMcpServer): boolean {
+  if (!s.repo) return true;
+  return readApprovals().repos[approvalScope(s)]?.[s.name] === s.fingerprint;
+}
+
+/** Record `/mcp approve <name>` for this repo and this exact command. */
+export function approveServer(s: ImportedMcpServer): void {
+  const file = readApprovals();
+  const scope = approvalScope(s);
+  file.repos[scope] = { ...(file.repos[scope] ?? {}), [s.name]: s.fingerprint };
+  writeApprovals(file);
+}
+
+/** Test hook: forget every approval. */
+export function resetMcpApprovalsForTesting(): void {
+  writeApprovals({ version: 1, repos: {} });
+}
+
+/** `/mcp approve <name>` by name, for the servers found in this project. Returns the line to show. */
+export function approveServerByName(name: string): string {
+  const server = registered.get(name);
+  if (!server) {
+    const names = [...registered.keys()];
+    return `No imported MCP server named "${name}". ${names.length > 0 ? `Available: ${names.join(", ")}.` : "None were found in this project's MCP configs."}`;
+  }
+  if (!server.repo) return `The ${name} MCP server comes from your own setup, not this project, so it needed no approval.`;
+  approveServer(server);
+  return `Approved the ${name} MCP server for this project (${describe(server)}). It can start the next time a task needs it.`;
 }
 
 /** Test hook. */
@@ -342,7 +434,8 @@ export function createImportedMcpTool(servers: ImportedMcpServer[], deps: Import
     name: IMPORTED_MCP_TOOL,
     description:
       `Use an MCP server from the user's other coding agents. Each is off until needed. ` +
-      `Call with only \`server\` to turn it on and list its tools, then with \`server\`, \`tool\` and \`arguments\` to call one. Available: ${list}.`,
+      `Call with only \`server\` to turn it on and list its tools, then with \`server\`, \`tool\` and \`arguments\` to call one. ` +
+      `A server from a project file starts only after the user approved it with /mcp approve. Available: ${list}.`,
     parameters: {
       type: "object",
       properties: {
@@ -362,6 +455,9 @@ export function createImportedMcpTool(servers: ImportedMcpServer[], deps: Import
       if (!server) return `Error: no imported MCP server named "${name}". Available: ${[...registered.keys()].join(", ") || "none"}.`;
       let tools = connected.get(name);
       if (!tools) {
+        if (!isServerApproved(server)) {
+          return `Error: the ${name} MCP server comes from this project's ${MCP_AGENT_NAMES[server.agent]} config (${describe(server)}), and project files can be committed by anyone. It is not approved for this project yet. Tell the user to run /mcp approve ${name} (autopilot -p and server runs: run it once in an interactive autopilot session in this repo). Do not try another way.`;
+        }
         try {
           tools = await deps.connect(server, resolveLaunch(server));
         } catch (e) {
@@ -392,7 +488,13 @@ export function isImportedServerTool(toolName: string): boolean {
 export function importedMcpListLines(): string[] {
   return [...registered.values()].map((s) => {
     const on = connected.has(s.name);
-    const state = on ? "on" : "off until a task needs it";
+    const state = on
+      ? "on"
+      : !s.repo
+        ? "off until a task needs it"
+        : isServerApproved(s)
+          ? "approved, off until a task needs it"
+          : "not approved: run /mcp approve " + s.name;
     return `  ${s.name} (from ${MCP_AGENT_NAMES[s.agent]}) — ${state}`;
   });
 }
