@@ -71,8 +71,30 @@ export interface McpDiscovery {
   skipped: SkippedServer[];
 }
 
-function fingerprintOf(kind: string, command: string[] | undefined, url: string | undefined): string {
-  return createHash("sha256").update(JSON.stringify({ kind, command: command ?? null, url: url ?? null })).digest("hex").slice(0, 16);
+/**
+ * What an approval covers: the launch, not just the command line. `env` and
+ * `headers` are read from the file again at start, so a changed
+ * `NODE_OPTIONS` or `LD_PRELOAD` must change this too (hashed, never stored).
+ */
+function fingerprintOf(
+  kind: string,
+  command: string[] | undefined,
+  url: string | undefined,
+  env?: Record<string, string>,
+  headers?: Record<string, string>,
+): string {
+  return createHash("sha256")
+    .update(JSON.stringify({ kind, command: command ?? null, url: url ?? null, env: env ?? null, headers: headers ?? null }))
+    .digest("hex")
+    .slice(0, 16);
+}
+
+/** Only string values, as written: `${VAR}` stays unexpanded here. */
+function stringRecord(v: unknown): Record<string, string> | undefined {
+  if (!isRecord(v)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, val] of Object.entries(v)) if (typeof val === "string") out[k] = val;
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 function strings(v: unknown): string[] {
@@ -86,7 +108,16 @@ function fromMcpServersEntry(name: string, raw: unknown, agent: McpAgent, source
   const type = typeof raw.type === "string" ? raw.type : undefined;
   if (typeof raw.command === "string" && raw.command.trim()) {
     const command = [raw.command, ...strings(raw.args)];
-    return { name, agent, sourcePath, pointer, kind: "local", command, supported: true, fingerprint: fingerprintOf("local", command, undefined) };
+    return {
+      name,
+      agent,
+      sourcePath,
+      pointer,
+      kind: "local",
+      command,
+      supported: true,
+      fingerprint: fingerprintOf("local", command, undefined, stringRecord(raw.env)),
+    };
   }
   if (typeof raw.url === "string" && raw.url.trim()) {
     const url = raw.url;
@@ -104,7 +135,7 @@ function fromMcpServersEntry(name: string, raw: unknown, agent: McpAgent, source
       url,
       transport,
       supported: true,
-      fingerprint: fingerprintOf("remote", undefined, url),
+      fingerprint: fingerprintOf("remote", undefined, url, undefined, stringRecord(raw.headers)),
     };
   }
   return null;
@@ -117,7 +148,16 @@ function fromOpenCodeEntry(name: string, raw: unknown, sourcePath: string, point
   if (raw.type === "local") {
     const command = strings(raw.command);
     if (command.length === 0) return null;
-    return { name, agent: "opencode", sourcePath, pointer, kind: "local", command, supported: true, fingerprint: fingerprintOf("local", command, undefined) };
+    return {
+      name,
+      agent: "opencode",
+      sourcePath,
+      pointer,
+      kind: "local",
+      command,
+      supported: true,
+      fingerprint: fingerprintOf("local", command, undefined, stringRecord(raw.environment)),
+    };
   }
   if (raw.type === "remote" && typeof raw.url === "string") {
     return {
@@ -129,7 +169,7 @@ function fromOpenCodeEntry(name: string, raw: unknown, sourcePath: string, point
       url: raw.url,
       transport: "http",
       supported: true,
-      fingerprint: fingerprintOf("remote", undefined, raw.url),
+      fingerprint: fingerprintOf("remote", undefined, raw.url, undefined, stringRecord(raw.headers)),
     };
   }
   return null;

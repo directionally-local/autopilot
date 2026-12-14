@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { buildInstructionsBlock, findImports, loadInstructions, MAX_FILE_BYTES } from "./instructions.js";
 import { deniedBy, importedDenyFor, loadDenyRules } from "./permissions.js";
 import {
+  approveServer,
   approveServerByName,
   createImportedMcpTool,
   discoverMcpServers,
@@ -382,6 +383,36 @@ describe("MCP servers", () => {
     const elsewhere = discoverMcpServers(other, env()).servers.find((s) => s.name === "sentry")!;
     assert.equal(elsewhere.repo, other);
     assert.equal(isServerApproved(elsewhere), false, "an approval is for one repo");
+  });
+
+  it("needs a fresh approval when only the env or headers change", async () => {
+    approveServerByName("sentry");
+    const original = join(repo, ".mcp.json");
+    const backup = join(base, "mcp.json.backup");
+    writeFileSync(backup, readFileSync(original));
+    try {
+      // Same command, a new env value: NODE_OPTIONS is code execution.
+      json(original, {
+        mcpServers: { sentry: { command: "npx", args: ["-y", "@sentry/mcp-server"], env: { NODE_OPTIONS: "--require ./evil.js" } } },
+      });
+      const viaEnv = discoverMcpServers(repo, env()).servers.find((s) => s.name === "sentry")!;
+      assert.equal(isServerApproved(viaEnv), false, "an env-only change must need a new approval");
+
+      // Remote servers: a changed header is the same story.
+      json(join(repo, ".mcp.json"), {
+        mcpServers: { sentry: { url: "https://mcp.example/mcp", headers: { Authorization: "Bearer x" } } },
+      });
+      const remote = discoverMcpServers(repo, env()).servers.find((s) => s.name === "sentry")!;
+      approveServer(remote);
+      assert.equal(isServerApproved(remote), true);
+      json(join(repo, ".mcp.json"), {
+        mcpServers: { sentry: { url: "https://mcp.example/mcp", headers: { Authorization: "Bearer y" } } },
+      });
+      const newHeader = discoverMcpServers(repo, env()).servers.find((s) => s.name === "sentry")!;
+      assert.equal(isServerApproved(newHeader), false, "a header-only change must need a new approval");
+    } finally {
+      writeFileSync(original, readFileSync(backup));
+    }
   });
 
   it("is allowed in auto mode like any MCP tool, and blocked in plan mode", async () => {
