@@ -1,5 +1,6 @@
 import type { ToolSpec, ToolOutput } from "./registry.js";
 import { getUserAgent } from "../util/version.js";
+import { secretSendRefusal } from "../util/secret-guard.js";
 
 interface Args {
   query: string;
@@ -42,6 +43,8 @@ export const searchWebTool: ToolSpec<Args> = {
   needsPermission: false,
   render: (args) => ({ title: `search web: ${args.query ?? ""}` }),
   async run(args): Promise<ToolOutput> {
+    const refusal = secretSendRefusal(args.query);
+    if (refusal) throw new Error(refusal);
     const count = Math.min(Math.max(args.count ?? DEFAULT_RESULTS, 1), MAX_RESULTS);
     try {
       const results = await searchDuckDuckGo(args.query, count);

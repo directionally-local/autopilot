@@ -9,6 +9,7 @@ import {
   resolveNetworkTarget,
 } from "../util/network-target.js";
 import type { ToolSpec, ToolContext, ToolOutput } from "./registry.js";
+import { secretSendRefusal } from "../util/secret-guard.js";
 
 interface Args {
   url: string;
@@ -116,6 +117,8 @@ export const browserFetchTool: ToolSpec<Args> = {
     // Web pages only: a file:// URL would read local files (credentials
     // included) without the read tool's permission check.
     assertWebUrl(args.url);
+    const refusal = secretSendRefusal(args.url);
+    if (refusal) throw new Error(refusal);
     let playwright: typeof import("playwright") | undefined;
     try {
       playwright = await import("playwright");

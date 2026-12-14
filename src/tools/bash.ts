@@ -8,6 +8,7 @@ import { previewCommand } from "../util/command-preview.js";
 import { getUserAgent } from "../util/version.js";
 import { interactiveCommandHint, userShellCommandsEnabled } from "../agent/user-shell.js";
 import { readEnv } from "../util/env.js";
+import { commandReadsSecret } from "../util/secret-guard.js";
 import { JobManager, type JobRecord } from "../jobs/manager.js";
 import { trackHandedOffJob } from "../jobs/handoff.js";
 
@@ -669,6 +670,9 @@ function killProcessTree(child: ChildProcess): void {
 }
 
 async function runBash(args: Args, ctx: ToolContext): Promise<ToolOutput> {
+  const secretRefusal = commandReadsSecret(args.command, ctx.cwd);
+  if (secretRefusal) throw new Error(secretRefusal);
+
   const timeout = Math.min(Math.max(1000, args.timeout_ms ?? DEFAULT_TIMEOUT), MAX_TIMEOUT);
 
   const pushGuard = await guardGitPush(args.command, ctx);

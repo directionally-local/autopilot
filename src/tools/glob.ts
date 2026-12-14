@@ -1,6 +1,7 @@
 import type { ToolSpec } from "./registry.js";
 import { resolvePath, collapsePath } from "../util/paths.js";
 import { globStream } from "../util/glob.js";
+import { secretListRefusal, secretMatchPaths } from "../util/secret-guard.js";
 
 interface Args {
   pattern: string;
@@ -25,6 +26,8 @@ export const globTool: ToolSpec<Args> = {
   async run(args, ctx) {
     if (ctx.signal?.aborted) throw new DOMException("aborted", "AbortError");
     const root = args.path ? resolvePath(ctx.cwd, args.path) : ctx.cwd;
+    const refusal = secretListRefusal(root, ctx.cwd);
+    if (refusal) throw new Error(refusal);
     // Stream results so a Ctrl+C during a recursive walk over a large
     // monorepo can interrupt promptly.
     const stream = globStream(args.pattern, {
@@ -52,7 +55,8 @@ export const globTool: ToolSpec<Args> = {
       ctx.signal?.removeEventListener("abort", onAbort);
     }
     entries.sort((a, b) => (b.stats?.mtimeMs ?? 0) - (a.stats?.mtimeMs ?? 0));
-    const paths = entries.slice(0, 200).map((e) => e.path);
+    const secret = new Set(secretMatchPaths(entries.map((e) => e.path), ctx.cwd));
+    const paths = entries.filter((e) => !secret.has(e.path)).slice(0, 200).map((e) => e.path);
     return paths.length ? paths.join("\n") : "(no matches)";
   },
 };
