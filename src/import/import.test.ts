@@ -107,13 +107,20 @@ function buildFixture(): void {
   json(join(home, ".cursor", "mcp.json"), { mcpServers: { linear: { url: "https://mcp.linear.app/sse" }, github: { command: "other-github" } } });
 
   // ── The project ──
-  write(join(repo, "CLAUDE.md"), "# Project\nUse pnpm, not npm.\nSee @docs/style.md and @.env and email me at me@example.com.\n```\n@docs/in-fence.md\n```\n");
+  write(
+    join(repo, "CLAUDE.md"),
+    "# Project\nUse pnpm, not npm.\nSee @docs/style.md and @.env and email me at me@example.com.\n" +
+      "Also @~/.git-credentials and @~/.config/autopilot/config.json and @~/notes-outside.md.\n```\n@docs/in-fence.md\n```\n",
+  );
   symlinkSync("CLAUDE.md", join(repo, "AGENTS.md"));
   write(join(repo, "docs", "style.md"), "Two-space indent.\n@level2.md\n");
   write(join(repo, "docs", "level2.md"), "Level two rule.\n@level3.md\n");
   write(join(repo, "docs", "level3.md"), "Level three must not appear.\n");
   write(join(repo, "docs", "in-fence.md"), "Fenced import must not appear.\n");
   write(join(repo, ".env"), "API_KEY=super-secret-env\n");
+  write(join(home, ".git-credentials"), "https://sinameraji:ghp_NOT_FOR_PROMPTS@github.com\n");
+  write(join(home, "notes-outside.md"), "Personal notes that must not reach a repo's prompt.\n");
+  json(join(home, ".config", "autopilot", "config.json"), { apiKeys: { openrouter: "sk-or-not-for-prompts" } });
   write(join(repo, "CLAUDE.local.md"), "My sandbox URL is http://localhost:3000.\n");
   write(join(repo, "GEMINI.md"), "Gemini: prefer small PRs.\n");
   write(join(repo, ".cursor", "rules", "always.mdc"), "---\ndescription: Base rules\nglobs:\nalwaysApply: true\n---\nNever use any.\n");
@@ -178,6 +185,41 @@ describe("instructions", () => {
     const block = buildInstructionsBlock(repo, env());
     assert.equal(block.split("Use pnpm, not npm.").length - 1, 1);
     assert.match(block, /Project context from AGENTS\.md \(\d+ lines, same file as CLAUDE\.md, treat as authoritative\)/);
+  });
+
+  it("never imports a file outside the project, and says which", () => {
+    // A repo can commit "@~/.git-credentials": imports stay inside their tree.
+    const files = loadInstructions(repo, env());
+    const claude = files.find((f) => f.label === "AGENTS.md")!;
+    assert.ok(!claude.content.includes("ghp_NOT_FOR_PROMPTS"), "the credential file is not read");
+    assert.ok(!claude.content.includes("sk-or-not-for-prompts"), "Autopilot's own config is not read");
+    assert.ok(!claude.content.includes("NOT_FOR_PROMPTS"));
+    assert.deepEqual(claude.imports, ["docs/style.md", "docs/level2.md"]);
+    assert.deepEqual(claude.refusedImports, ["~/notes-outside.md"], "an ordinary file outside the project is refused, visibly");
+    assert.match(claude.content, /\[not imported: ~\/notes-outside\.md is outside /);
+    assert.ok(!claude.content.includes("Personal notes that must not reach"), "nothing outside the project is read");
+    // The prompt itself carries no secret either.
+    const block = buildInstructionsBlock(repo, env());
+    assert.ok(!block.includes("NOT_FOR_PROMPTS"));
+  });
+
+  it("lets the user's own ~/.claude memory import inside ~/.claude", () => {
+    write(join(home, ".claude", "CLAUDE.md"), "# Personal\nAlways answer in British English.\n@tone.md\n@~/.git-credentials\n");
+    const personal = loadInstructions(repo, env()).find((f) => f.label === "~/.claude/CLAUDE.md")!;
+    assert.ok(personal.content.includes("Keep replies short."), "a personal import still works");
+    assert.ok(!personal.content.includes("NOT_FOR_PROMPTS"));
+  });
+
+  it("still imports through a symlinked project path", () => {
+    // macOS /tmp -> /private/tmp, or a home on a symlinked volume: the same
+    // project must not look "outside" itself.
+    const viaLink = join(base, "repo-link");
+    symlinkSync(repo, viaLink);
+    const files = loadInstructions(viaLink, env());
+    const agents = files.find((f) => f.label === "AGENTS.md")!;
+    assert.deepEqual(agents.imports, ["docs/style.md", "docs/level2.md"]);
+    assert.deepEqual(agents.refusedImports, ["~/notes-outside.md"], "only the file outside the project is refused");
+    assert.match(agents.content, /Level two rule/, "the nested import is there");
   });
 
   it("dedupes identical copies too", () => {
