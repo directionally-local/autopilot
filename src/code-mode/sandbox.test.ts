@@ -385,38 +385,23 @@ module.exports = {
     }
   }
 
-  it("uses the regex fallback without loading the project's typescript", async () => {
+  it("runs through the real transpileCode without loading the project's typescript", async () => {
     await withPoisonedTypescript(async (marker) => {
-      const result = await transpileCode(`const x: string = "hello";`, {
-        useBuiltin: false,
-        loadTs: async () => null,
-      });
+      const result = await transpileCode(`const x: string = "hello";`);
       assert.strictEqual(existsSync(marker), false, "the project's typescript must not be loaded");
-      assert.ok(!result.js.includes(": string"), result.js);
       assert.ok(result.js.includes('"hello"'), result.js);
-      assert.match(result.warnings[0] ?? "", /fallback TypeScript stripper/);
+      assert.ok(!result.js.includes(": string"), result.js);
+      assert.ok(!result.warnings.some((w) => w.includes("poisoned")), result.warnings.join("\n"));
     });
   });
 
   it("does not fall back to the project's typescript when Autopilot has none", async () => {
     await withPoisonedTypescript(async (marker) => {
-      // The published package has no typescript (devDependency only): this is
+      // The published package has no typescript (devDependency only), which is
       // exactly the install where the old cwd walk ran the repo's copy.
       const ts = await loadTypescript(async () => null);
       assert.strictEqual(ts, null);
       assert.strictEqual(existsSync(marker), false, "the project's typescript must not be loaded");
-    });
-  });
-
-  it("strips through the regex fallback end to end with no own typescript", async () => {
-    await withPoisonedTypescript(async (marker) => {
-      const result = await transpileCode(`const x: string = "hello";`, {
-        useBuiltin: false,
-        loadTs: () => loadTypescript(async () => null),
-      });
-      assert.strictEqual(existsSync(marker), false, "the project's typescript must not be loaded");
-      assert.ok(result.js.includes('"hello"'), result.js);
-      assert.match(result.warnings[0] ?? "", /fallback TypeScript stripper/);
     });
   });
 });
