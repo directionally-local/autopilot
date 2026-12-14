@@ -159,7 +159,13 @@ export function formatChecklist(s: SetupScan): string | null {
   for (const c of s.commandsSkipped) byReason.set(c.reason, (byReason.get(c.reason) ?? 0) + 1);
   for (const [reason, n] of byReason) skip(`${plural(n, "Claude Code command")} not brought in · ${SKIP_REASON_TEXT[reason][n === 1 ? 0 : 1]}`);
   for (const m of s.mcpSkipped) skip(`${m.name} MCP server (${MCP_AGENT_NAMES[m.agent]}) not brought in · ${m.reason}`);
-  if (s.mcp.length > 0) lines.push("  MCP servers stay off until a task needs one.");
+  if (s.mcp.length > 0) {
+    lines.push("  MCP servers stay off until a task needs one.");
+    const fromProject = s.mcp.filter((m) => m.repo);
+    if (fromProject.length > 0) {
+      lines.push(`  The ${fromProject.map((m) => m.name).join(", ")} from this project's files need /mcp approve <name> first.`);
+    }
+  }
   return lines.join("\n");
 }
 

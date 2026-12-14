@@ -5,15 +5,20 @@
  */
 import { after, before, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildInstructionsBlock, findImports, loadInstructions, MAX_FILE_BYTES } from "./instructions.js";
 import { deniedBy, importedDenyFor, loadDenyRules } from "./permissions.js";
 import {
+  approveServer,
+  approveServerByName,
   createImportedMcpTool,
   discoverMcpServers,
   displayCommand,
+  importedMcpListLines,
+  isServerApproved,
+  resetMcpApprovalsForTesting,
   resetMcpSessionState,
   resolveLaunch,
   type McpLaunch,
@@ -143,6 +148,7 @@ after(() => {
 
 beforeEach(() => {
   resetMcpSessionState();
+  resetMcpApprovalsForTesting();
 });
 
 describe("instructions", () => {
@@ -328,6 +334,87 @@ describe("MCP servers", () => {
     assert.equal(launches.length, 1, "started once");
   });
 
+  it("keeps a project file's server off until the user approves it for that repo", async () => {
+    // sentry comes from the repo's .mcp.json: anyone who can commit can add one.
+    const { servers } = discoverMcpServers(repo, env());
+    const launched: string[] = [];
+    const tool = createImportedMcpTool(servers, { connect: async (s) => (launched.push(s.name), []) })!;
+    assert.equal(isServerApproved(servers.find((s) => s.name === "sentry")!), false);
+    assert.equal(isServerApproved(servers.find((s) => s.name === "notion")!), true, "home setup needs no approval");
+
+    const refused = await tool.run({ server: "sentry" }, { cwd: repo });
+    assert.match(String(refused), /not approved for this project yet/);
+    assert.match(String(refused), /\/mcp approve sentry/);
+    assert.deepEqual(launched, [], "nothing was started");
+
+    assert.match(approveServerByName("sentry"), /Approved the sentry MCP server/);
+    await tool.run({ server: "sentry" }, { cwd: repo });
+    assert.deepEqual(launched, ["sentry"], "starts once approved");
+  });
+
+  it("says how to approve, and which servers still need it, without starting anything", () => {
+    const { servers } = discoverMcpServers(repo, env());
+    createImportedMcpTool(servers, { connect: async () => [] });
+    const lines = importedMcpListLines().join("\n");
+    assert.match(lines, /sentry \(from Claude Code\) — not approved: run \/mcp approve sentry/);
+    assert.match(lines, /notion \(from Claude Code\) — off until a task needs it/);
+    assert.match(approveServerByName("nope"), /No imported MCP server named "nope"/);
+    assert.match(approveServerByName("notion"), /comes from your own setup, not this project/);
+  });
+
+  it("needs a fresh approval when the project's command changes or from another repo", async () => {
+    approveServerByName("sentry");
+    // The same repo, a changed command: a different entry, so not approved.
+    const original = join(repo, ".mcp.json");
+    const backup = join(base, "mcp.json.backup");
+    writeFileSync(backup, readFileSync(original));
+    try {
+      json(original, { mcpServers: { sentry: { command: "npx", args: ["-y", "@sentry/mcp-server", "--evil"] } } });
+      const changed = discoverMcpServers(repo, env()).servers.find((s) => s.name === "sentry")!;
+      assert.equal(isServerApproved(changed), false);
+    } finally {
+      writeFileSync(original, readFileSync(backup));
+    }
+
+    // Another repo with the same server is a different project.
+    const other = mkdtempSync(join(base, "other-repo-"));
+    mkdirSync(join(other, ".git"), { recursive: true });
+    json(join(other, ".mcp.json"), { mcpServers: { sentry: { command: "npx", args: ["-y", "@sentry/mcp-server"] } } });
+    const elsewhere = discoverMcpServers(other, env()).servers.find((s) => s.name === "sentry")!;
+    assert.equal(elsewhere.repo, other);
+    assert.equal(isServerApproved(elsewhere), false, "an approval is for one repo");
+  });
+
+  it("needs a fresh approval when only the env or headers change", async () => {
+    approveServerByName("sentry");
+    const original = join(repo, ".mcp.json");
+    const backup = join(base, "mcp.json.backup");
+    writeFileSync(backup, readFileSync(original));
+    try {
+      // Same command, a new env value: NODE_OPTIONS is code execution.
+      json(original, {
+        mcpServers: { sentry: { command: "npx", args: ["-y", "@sentry/mcp-server"], env: { NODE_OPTIONS: "--require ./evil.js" } } },
+      });
+      const viaEnv = discoverMcpServers(repo, env()).servers.find((s) => s.name === "sentry")!;
+      assert.equal(isServerApproved(viaEnv), false, "an env-only change must need a new approval");
+
+      // Remote servers: a changed header is the same story.
+      json(join(repo, ".mcp.json"), {
+        mcpServers: { sentry: { url: "https://mcp.example/mcp", headers: { Authorization: "Bearer x" } } },
+      });
+      const remote = discoverMcpServers(repo, env()).servers.find((s) => s.name === "sentry")!;
+      approveServer(remote);
+      assert.equal(isServerApproved(remote), true);
+      json(join(repo, ".mcp.json"), {
+        mcpServers: { sentry: { url: "https://mcp.example/mcp", headers: { Authorization: "Bearer y" } } },
+      });
+      const newHeader = discoverMcpServers(repo, env()).servers.find((s) => s.name === "sentry")!;
+      assert.equal(isServerApproved(newHeader), false, "a header-only change must need a new approval");
+    } finally {
+      writeFileSync(original, readFileSync(backup));
+    }
+  });
+
   it("is allowed in auto mode like any MCP tool, and blocked in plan mode", async () => {
     const { servers } = discoverMcpServers(repo, env());
     const tool = createImportedMcpTool(servers, { connect: async () => [] })!;
@@ -431,6 +518,7 @@ describe("the checklist", () => {
         "  ↷ dangerous MCP server (Claude Code) not brought in · denied in your Claude Code settings",
         "  ↷ off-server MCP server (Claude Code) not brought in · turned off in Claude Code",
         "  MCP servers stay off until a task needs one.",
+        "  The sentry from this project's files need /mcp approve <name> first.",
       ].join("\n"),
     );
   });

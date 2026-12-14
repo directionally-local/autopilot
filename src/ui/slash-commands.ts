@@ -9,7 +9,7 @@
  */
 import { buildWhereYouLeftOff, formatWhereYouLeftOff, type WhereYouLeftOff } from "./resume-summary.js";
 import { setupImportReport } from "../import/setup.js";
-import { importedMcpListLines } from "../import/mcp.js";
+import { approveServerByName, importedMcpListLines } from "../import/mcp.js";
 import React from "react";
 import { workerRegistry } from "../tools/worker-registry.js";
 import { formatSubagentStats, readSubagentStats } from "../tools/subagent-stats.js";
@@ -1587,6 +1587,12 @@ const handleMcp: Handler = (ctx, _rest, arg) => {
     }
     return true;
   }
+  if (arg.startsWith("approve ")) {
+    const name = arg.slice("approve ".length).trim();
+    const line = name ? approveServerByName(name) : "usage: /mcp approve <name>";
+    setEvents((e) => [...e, { kind: "info", key: mkKey(), text: line }]);
+    return true;
+  }
   if (arg === "reload") {
     if (busy) {
       setEvents((e) => [...e, { kind: "info", key: mkKey(), text: "can't /mcp reload while model is running" }]);
@@ -1601,7 +1607,7 @@ const handleMcp: Handler = (ctx, _rest, arg) => {
     void ctx.initMcp();
     return true;
   }
-  setEvents((e) => [...e, { kind: "info", key: mkKey(), text: "usage: /mcp list | reload" }]);
+  setEvents((e) => [...e, { kind: "info", key: mkKey(), text: "usage: /mcp list | reload | approve <name>" }]);
   return true;
 };
 
