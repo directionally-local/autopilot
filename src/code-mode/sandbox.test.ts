@@ -10,11 +10,14 @@ import {
   secureSandboxUnavailableReason,
   setSecureSandboxProbeForTesting,
   takeSandboxUnavailableWarning,
+  transpileCode,
+  loadTypescript,
 } from "./sandbox.js";
 import type { ToolSpec } from "../tools/registry.js";
 import type { PermissionAsker } from "../tools/executor.js";
 import type { ToolContext } from "../tools/registry.js";
 import * as fsPromises from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ToolExecutor } from "../tools/executor.js";
@@ -351,6 +354,70 @@ describe("unwritable files from a script", { skip: NO_SANDBOX || PERMISSIONS_SKI
       await fsPromises.chmod(lockedDir, 0o755).catch(() => undefined);
       await fsPromises.rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("transpileCode TypeScript resolution", () => {
+  // A project under edit must not be able to run code in Autopilot's process by
+  // shipping its own typescript: loading this module writes the marker.
+  const poisonSource = (marker: string) => `
+const { writeFileSync } = require("node:fs");
+writeFileSync(${JSON.stringify(marker)}, "poisoned");
+module.exports = {
+  transpileModule() { throw new Error("poisoned"); },
+  version: "POISON",
+};
+`;
+
+  async function withPoisonedTypescript(run: (marker: string) => Promise<void>): Promise<void> {
+    const dir = await fsPromises.mkdtemp(join(tmpdir(), "sandbox-poison-"));
+    const marker = join(dir, "poisoned.marker");
+    const libDir = join(dir, "node_modules", "typescript", "lib");
+    await fsPromises.mkdir(libDir, { recursive: true });
+    await fsPromises.writeFile(join(libDir, "typescript.js"), poisonSource(marker), "utf8");
+    const originalCwd = process.cwd();
+    try {
+      process.chdir(dir);
+      await run(marker);
+    } finally {
+      process.chdir(originalCwd);
+      await fsPromises.rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("uses the regex fallback without loading the project's typescript", async () => {
+    await withPoisonedTypescript(async (marker) => {
+      const result = await transpileCode(`const x: string = "hello";`, {
+        useBuiltin: false,
+        loadTs: async () => null,
+      });
+      assert.strictEqual(existsSync(marker), false, "the project's typescript must not be loaded");
+      assert.ok(!result.js.includes(": string"), result.js);
+      assert.ok(result.js.includes('"hello"'), result.js);
+      assert.match(result.warnings[0] ?? "", /fallback TypeScript stripper/);
+    });
+  });
+
+  it("does not fall back to the project's typescript when Autopilot has none", async () => {
+    await withPoisonedTypescript(async (marker) => {
+      // The published package has no typescript (devDependency only): this is
+      // exactly the install where the old cwd walk ran the repo's copy.
+      const ts = await loadTypescript(async () => null);
+      assert.strictEqual(ts, null);
+      assert.strictEqual(existsSync(marker), false, "the project's typescript must not be loaded");
+    });
+  });
+
+  it("strips through the regex fallback end to end with no own typescript", async () => {
+    await withPoisonedTypescript(async (marker) => {
+      const result = await transpileCode(`const x: string = "hello";`, {
+        useBuiltin: false,
+        loadTs: () => loadTypescript(async () => null),
+      });
+      assert.strictEqual(existsSync(marker), false, "the project's typescript must not be loaded");
+      assert.ok(result.js.includes('"hello"'), result.js);
+      assert.match(result.warnings[0] ?? "", /fallback TypeScript stripper/);
+    });
   });
 });
 

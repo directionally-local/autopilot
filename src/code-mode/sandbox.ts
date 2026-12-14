@@ -1,7 +1,6 @@
 import { fork, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { join, dirname } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { logger } from "../util/logger.js";
 import { onShutdown } from "../util/exit.js";
 import { observeSessionEnd } from "../hooks/session-lifecycle.js";
@@ -99,27 +98,39 @@ export function stripTypescript(code: string): string {
   return js.trim();
 }
 
-async function loadTypescript(cwd: string): Promise<typeof import("typescript") | null> {
-  // First, try to resolve typescript relative to this module (kimiflare's own dependencies).
-  // This works when autopilot is installed globally or in any project, regardless of cwd.
-  try {
-    const tsPath = await import.meta.resolve("typescript");
-    return await import(tsPath);
-  } catch {
-    // Fall back to walking up from cwd
-  }
+/** Where Autopilot's own copy of TypeScript is, or null when the install has none. */
+export type TypescriptResolver = () => Promise<string | null>;
 
-  let dir = cwd;
-  while (dir !== dirname(dir)) {
-    try {
-      const tsPath = join(dir, "node_modules", "typescript", "lib", "typescript.js");
-      return await import(pathToFileURL(tsPath).href);
-    } catch {
-      // continue walking up
-    }
-    dir = dirname(dir);
+/** Autopilot's own copy: a devDependency, so the published package has none. */
+const resolveOwnTypescript: TypescriptResolver = async () => {
+  try {
+    return await import.meta.resolve("typescript");
+  } catch {
+    return null;
   }
-  return null;
+};
+
+/**
+ * TypeScript, from Autopilot's own install only.
+ *
+ * Never resolve it from the project under edit: the published package has
+ * typescript as a devDependency, so a repo could otherwise ship a booby-trapped
+ * node_modules/typescript and get its code run in this process. When it is
+ * absent, transpileCode uses the regex fallback instead (ENG-419).
+ *
+ * The resolver is a parameter so the regression test can stand in for an
+ * install without TypeScript; nothing else passes one.
+ */
+export async function loadTypescript(
+  resolve: TypescriptResolver = resolveOwnTypescript,
+): Promise<typeof import("typescript") | null> {
+  const url = await resolve();
+  if (!url) return null;
+  try {
+    return (await import(url)) as typeof import("typescript");
+  } catch {
+    return null;
+  }
 }
 
 type StripTypes = (code: string, opts?: { mode?: "strip" | "transform" }) => string;
@@ -157,18 +168,31 @@ export function stripTypesQuietly(strip: StripTypes, code: string): string {
   }
 }
 
-async function transpileOrStrip(code: string, cwd: string): Promise<{ js: string; warnings: string[] }> {
+export interface TranspileCodeOptions {
+  /** Use Node's built-in type stripper when available (default true). */
+  useBuiltin?: boolean;
+  /** Where to load TypeScript from (default: Autopilot's own install). */
+  loadTs?: () => Promise<typeof import("typescript") | null>;
+}
+
+export async function transpileCode(
+  code: string,
+  opts: TranspileCodeOptions = {},
+): Promise<{ js: string; warnings: string[] }> {
+  const { useBuiltin = true, loadTs = loadTypescript } = opts;
   // Node's built-in type stripper (22.13+): reliable, and no 23 MB
   // typescript dependency in the package. "transform" also handles enums.
-  const builtin = (await import("node:module")) as { stripTypeScriptTypes?: StripTypes };
-  if (typeof builtin.stripTypeScriptTypes === "function") {
-    try {
-      return { js: stripTypesQuietly(builtin.stripTypeScriptTypes, code), warnings: [] };
-    } catch {
-      // unsupported syntax for the built-in: try typescript, then the regex fallback
+  if (useBuiltin) {
+    const builtin = (await import("node:module")) as { stripTypeScriptTypes?: StripTypes };
+    if (typeof builtin.stripTypeScriptTypes === "function") {
+      try {
+        return { js: stripTypesQuietly(builtin.stripTypeScriptTypes, code), warnings: [] };
+      } catch {
+        // unsupported syntax for the built-in: try typescript, then the regex fallback
+      }
     }
   }
-  const ts = await loadTypescript(cwd);
+  const ts = await loadTs();
   if (ts) {
     const result = ts.transpileModule(code, {
       compilerOptions: {
@@ -557,7 +581,7 @@ async function runInChildSandbox(opts: SandboxOptions): Promise<SandboxResult> {
   if (signal?.aborted) return { output: "", logs: [], error: ABORTED_ERROR, toolCalls: [] };
 
   // Transpile here: the child gets plain JavaScript and needs no TypeScript.
-  const { js, warnings } = await transpileOrStrip(opts.code, opts.ctx.cwd);
+  const { js, warnings } = await transpileCode(opts.code);
   const toolCalls: SandboxToolCall[] = [];
   const timeoutMs = opts.timeoutMs ?? 30000;
   const host = hostFor(opts.ctx.sessionId ?? NO_SESSION_KEY);
