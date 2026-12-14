@@ -209,9 +209,19 @@ interface Budget {
   left: number;
 }
 
-/** Where a file's `@imports` may point: its own project, or the user's ~/.claude setup. */
+/**
+ * Where a file's `@imports` may point: its own project, or the user's ~/.claude
+ * setup. Resolved through symlinks once, because every target is compared as a
+ * real path: a project opened through /tmp -> /private/tmp or a symlinked home
+ * would otherwise look "outside" itself.
+ */
 function scopeRoot(c: { scope: "project" | "personal" }, root: string, home: string): string {
-  return c.scope === "personal" ? join(home, ".claude") : root;
+  const dir = c.scope === "personal" ? join(home, ".claude") : root;
+  try {
+    return realpathSync(dir);
+  } catch {
+    return dir;
+  }
 }
 
 /** True when `path` is `root` or inside it, after resolving symlinks where possible. */
@@ -265,7 +275,17 @@ function expandImports(
 /** The instruction files for `cwd`, highest precedence first, deduplicated. */
 export function loadInstructions(cwd: string, env?: ImportEnv): InstructionFile[] {
   const home = homeOf(env);
-  const root = projectRootOf(cwd);
+  // Compare and label by real paths: a project opened through /tmp -> /private/tmp
+  // (or any symlinked path) must still count as its own tree.
+  const realDir = (dir: string): string => {
+    try {
+      return realpathSync(dir);
+    } catch {
+      return dir;
+    }
+  };
+  const start = realDir(cwd);
+  const root = projectRootOf(start);
   const files: InstructionFile[] = [];
   const byReal = new Map<string, InstructionFile>();
   const byHash = new Map<string, InstructionFile>();
@@ -298,7 +318,7 @@ export function loadInstructions(cwd: string, env?: ImportEnv): InstructionFile[
     file.lineCount = file.content.split("\n").length;
   };
 
-  for (const c of candidates(cwd, root, home)) {
+  for (const c of candidates(start, root, home)) {
     if (c.agent !== "autopilot" && !importsOn) continue;
     const real = realOf(c.path);
     if (!real) continue;

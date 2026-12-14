@@ -204,6 +204,18 @@ describe("instructions", () => {
     assert.ok(!personal.content.includes("NOT_FOR_PROMPTS"));
   });
 
+  it("still imports through a symlinked project path", () => {
+    // macOS /tmp -> /private/tmp, or a home on a symlinked volume: the same
+    // project must not look "outside" itself.
+    const viaLink = join(base, "repo-link");
+    symlinkSync(repo, viaLink);
+    const files = loadInstructions(viaLink, env());
+    const agents = files.find((f) => f.label === "AGENTS.md")!;
+    assert.deepEqual(agents.imports, ["docs/style.md", "docs/level2.md"]);
+    assert.deepEqual(agents.refusedImports, ["~/notes-outside.md"], "only the file outside the project is refused");
+    assert.match(agents.content, /Level two rule/, "the nested import is there");
+  });
+
   it("dedupes identical copies too", () => {
     const d = mkdtempSync(join(tmpdir(), "ap-import-dup-"));
     try {
