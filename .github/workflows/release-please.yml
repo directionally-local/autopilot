@@ -57,6 +57,8 @@ jobs:
     needs: release-please
     if: needs.release-please.outputs.release_created == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    # Pin the job to the npm environment so npm's trusted publisher can require it (ENG-642).
+    environment: npm
     permissions:
       contents: read
       id-token: write
