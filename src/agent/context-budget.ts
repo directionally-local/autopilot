@@ -53,7 +53,7 @@ export const HANDOFF_WARNING_SHARE = 0.8;
 /** What the context-fill trigger asks for at a given fill. */
 export type HandoffTrigger = "none" | "ping" | "warning";
 
-/** Tunable shares; the defaults are the spec's starting points. */
+/** Tunable context-fill shares for the handoff notices. */
 export interface HandoffShares {
   ping?: number;
   warning?: number;

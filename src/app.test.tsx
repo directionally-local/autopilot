@@ -1,9 +1,25 @@
-import { describe, it } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import assert from "node:assert";
-import { readFile } from "node:fs/promises";
+import childProcess from "node:child_process";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import ts from "typescript";
+import { estimatePromptTokens } from "./agent/artifact-compaction.js";
+import { BUDGET_SAFETY_MARGIN_TOKENS, DEFAULT_MAX_COMPLETION_TOKENS, effectiveInputBudget } from "./agent/context-budget.js";
+import type { AgentTurnOpts } from "./agent/loop.js";
+import type { ChatMessage } from "./agent/messages.js";
+import { TurnSupervisor, type SupervisorCallbacks } from "./agent/supervisor.js";
 import { resolveTurnCodeMode } from "./agent/turn-code-mode.js";
 import { createQueueBatch } from "./agent/queue-batch.js";
+import { renderAppWithBridge, type Cfg } from "./app.js";
+import { projectCommandsDir } from "./commands/loader.js";
+import { setSessionModelFallback } from "./config.js";
+import { getModelOrInfer, registerUserModels } from "./models/registry.js";
+import { listSessions, saveSession } from "./sessions.js";
+import type { AppActions, AppSnapshot } from "./ui/app-bridge.js";
 import { replaceQueuedPrompt, replaceUserPromptEvent } from "./ui/app-helpers.js";
 import type { ChatEvent } from "./ui/view-types.js";
 
@@ -126,5 +142,228 @@ describe("prompt editing", () => {
       { kind: "user", key: "prompt-1", text: "amended", images: undefined },
       { kind: "user", key: "prompt-2", text: "follow-up", queued: true },
     ]);
+  });
+});
+
+const WIDE_MODEL = "fixture/wide";
+const NARROW_MODEL = "fixture/narrow";
+const HANDOFF = "Goal: complete the fixture\nCompleted: setup\nRemaining: verify\nCurrent state: ready\nContext: use the fixture";
+
+async function waitFor(check: () => boolean, what: string): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while (!check()) {
+    assert.ok(Date.now() < deadline, `timed out waiting for ${what}`);
+    await delay(10);
+  }
+}
+
+async function startHandoffApp(t: TestContext, cfg: Partial<Cfg> = {}, commandModel?: string) {
+  const cwd = process.cwd();
+  const project = await mkdtemp(join(tmpdir(), "app-handoff-"));
+  if (commandModel) {
+    const commands = projectCommandsDir(project);
+    await mkdir(commands, { recursive: true });
+    await writeFile(join(commands, "handoff-fixture.md"), `---\nmodel: ${commandModel}\n---\n$ARGUMENTS\n`);
+  }
+  process.chdir(project);
+  registerUserModels(([[WIDE_MODEL, 100_000], [NARROW_MODEL, 20_000]] as const).map(([id, budget]) => ({
+    ...getModelOrInfer(id), contextWindow: budget + DEFAULT_MAX_COMPLETION_TOKENS + BUDGET_SAFETY_MARGIN_TOKENS,
+  })));
+
+  const clipboard: string[] = [];
+  const execSync = childProcess.execSync;
+  const clipboardMock = t.mock.method(childProcess, "execSync", (command: string, opts?: childProcess.ExecSyncOptions) => {
+    if (/^(?:pbcopy$|clip$|xclip |xsel )/.test(command)) {
+      clipboard.push(String(opts?.input));
+      return Buffer.alloc(0);
+    }
+    return execSync(command, opts);
+  });
+  syncBuiltinESMExports();
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => assert.fail(`unexpected fetch: ${String(input)}`));
+
+  let actions: AppActions;
+  let snapshot: AppSnapshot;
+  let revision = 0;
+  const effects = new Map<string, string>();
+  const turns: Array<{ revision: number; model: string; tokens: number; notice?: string; history: ChatMessage[] }> = [];
+  // Stub the model turn, not the App's session manager, compaction, or handoff.
+  t.mock.method(TurnSupervisor.prototype, "startTurn", (opts: AgentTurnOpts, callbacks?: SupervisorCallbacks) => {
+    const { messages } = opts;
+    const lastUser = messages.findLastIndex((m) => m.role === "user");
+    const notice = messages.slice(lastUser + 1).find((m) => m.role === "system" &&
+      typeof m.content === "string" && m.content.startsWith("[context handoff]"))?.content as string | undefined;
+    const tokens = estimatePromptTokens(messages.slice(0, lastUser + 1));
+    const reply = opts.mode === "plan" || notice?.includes("final handoff") ? HANDOFF : "ok";
+    messages.push({ role: "assistant", content: reply });
+    turns.push({ revision, model: opts.model, tokens, notice, history: [...messages] });
+    void callbacks?.onDone?.();
+  });
+
+  const done = renderAppWithBridge({
+    model: WIDE_MODEL, provider: "openrouter", compiledContext: true, memoryEnabled: false,
+    // Startup's background skill indexing can outlive an individual fixture.
+    memoryDbPath: ":memory:",
+    codeMode: false, projectTour: false, subagentPolicy: "off", ...cfg,
+  }, {
+    connect: (a) => { actions = a; },
+    sync: (s) => {
+      snapshot = s;
+      revision++;
+      for (const event of s.events) {
+        if (event.kind === "info" && /^(?:Handoff complete:|auto-compacted:)/.test(event.text)) effects.set(event.key, event.text);
+      }
+    },
+  }, { hasUpdate: false, localVersion: null, latestVersion: null });
+  t.after(async () => {
+    try {
+      actions?.exit();
+      await done;
+    } finally {
+      clipboardMock.mock.restore();
+      syncBuiltinESMExports();
+      registerUserModels([]);
+      setSessionModelFallback(null);
+      process.chdir(cwd);
+    }
+  });
+  await waitFor(() => !!snapshot && (!commandModel || snapshot.customCommands.some((c) => c.name === "handoff-fixture")), "App startup");
+
+  const turn = async (prompt: string) => {
+    const count = turns.length;
+    actions.submit(prompt);
+    await waitFor(() => turns.length === count + 1 && revision > turns[count]!.revision && !snapshot.turnRunning, "completed turn");
+    return turns[count]!;
+  };
+  return {
+    actions: () => actions,
+    snapshot: () => snapshot,
+    clipboard,
+    effects,
+    turn,
+    turnAt(model: string, share: number, offset = 0) {
+      const target = Math.ceil(effectiveInputBudget(model) * share) + offset;
+      const existing = estimatePromptTokens(turns.at(-1)!.history);
+      assert.ok(target > existing, "fixture must grow to the requested fill");
+      const prompt = "x".repeat(Math.round((target - existing) * 3.5));
+      return turn(commandModel ? `/handoff-fixture ${prompt}` : prompt);
+    },
+    async handoffFrom(oldId: string) {
+      await waitFor(() => !!snapshot.sessionId && snapshot.sessionId !== oldId &&
+        snapshot.events.some((e) => e.kind === "info" && e.text.startsWith("Handoff complete:")), "handoff to a new session");
+      assert.match(clipboard.at(-1) ?? "", new RegExp(`^Continued from session: ${oldId}\\n`));
+      return snapshot.sessionId!;
+    },
+  };
+}
+
+describe("interactive context handoff", () => {
+  it("R2-2: delivers a fresh ping and warning and hands off twice in one App", async (t) => {
+    const app = await startHandoffApp(t);
+    await app.turn("Start the first session.");
+    const first = app.snapshot().sessionId!;
+    assert.match((await app.turnAt(WIDE_MODEL, 0.5)).notice ?? "", /50%.*natural break/);
+    assert.match((await app.turnAt(WIDE_MODEL, 0.8)).notice ?? "", /80%.*final handoff/);
+    const second = await app.handoffFrom(first);
+
+    await app.turn("Continue in the second session.");
+    const ping = await app.turnAt(WIDE_MODEL, 0.5);
+    const warning = await app.turnAt(WIDE_MODEL, 0.8);
+    assert.match(ping.notice ?? "", /50%.*natural break/, "the second session must get its own ping");
+    assert.match(warning.notice ?? "", /80%.*final handoff/, "the second session must get its own warning");
+    const third = await app.handoffFrom(second);
+    assert.notEqual(third, first);
+  });
+
+  it("R2-1: /clear and resuming a saved session allow a new ping", async (t) => {
+    const app = await startHandoffApp(t);
+    const seed = await app.turn("Start a conversation.");
+    const timestamp = new Date().toISOString();
+    await saveSession({
+      id: "resume-fixture", model: WIDE_MODEL, provider: "openrouter", cwd: process.cwd(),
+      createdAt: timestamp, updatedAt: timestamp, messages: seed.history,
+    });
+    const resume = (await listSessions(200, process.cwd())).find((s) => s.id === "resume-fixture");
+    assert.ok(resume);
+    assert.match((await app.turnAt(WIDE_MODEL, 0.5)).notice ?? "", /50%.*natural break/);
+
+    app.actions().runCommand("/clear");
+    await waitFor(() => app.snapshot().sessionId === null, "cleared session");
+    await app.turn("Start another conversation.");
+    assert.match((await app.turnAt(WIDE_MODEL, 0.5)).notice ?? "", /50%.*natural break/);
+
+    app.actions().pickResume(resume);
+    await waitFor(() => app.snapshot().sessionId === resume.id, "resumed session");
+    const turn = await app.turn("Resume this conversation.");
+    assert.equal(turn.notice, undefined);
+    assert.match((await app.turnAt(WIDE_MODEL, 0.5)).notice ?? "", /50%.*natural break/);
+  });
+
+  for (const source of ["/model", "custom command"] as const) {
+    it(`R2-4: computes both thresholds from the model selected by ${source}`, async (t) => {
+      const app = await startHandoffApp(t, {}, source === "custom command" ? NARROW_MODEL : undefined);
+      if (source === "/model") {
+        app.actions().runCommand(`/model ${NARROW_MODEL}`);
+        await waitFor(() => app.snapshot().model === NARROW_MODEL, "session model override");
+      }
+      await app.turn("Start this session.");
+      const first = app.snapshot().sessionId!;
+
+      const justBelowPing = await app.turnAt(NARROW_MODEL, 0.5, -2);
+      assert.equal(justBelowPing.tokens, 9_998);
+      assert.equal(justBelowPing.notice, undefined);
+      const ping = await app.turnAt(NARROW_MODEL, 0.5);
+      assert.equal(ping.model, NARROW_MODEL);
+      assert.equal(ping.tokens, 10_000);
+      assert.match(ping.notice ?? "", /50%.*natural break/);
+
+      const justBelowWarning = await app.turnAt(NARROW_MODEL, 0.8, -2);
+      assert.equal(justBelowWarning.tokens, 15_998);
+      assert.equal(justBelowWarning.notice, undefined);
+      const warning = await app.turnAt(NARROW_MODEL, 0.8);
+      assert.equal(warning.model, NARROW_MODEL);
+      assert.equal(warning.tokens, 16_000);
+      assert.match(warning.notice ?? "", /80%.*final handoff/);
+      await app.handoffFrom(first);
+    });
+  }
+
+  it("R2-5: hands off before compaction across 50%, 60%, and 80%", async (t) => {
+    const app = await startHandoffApp(t);
+    // Enough older turns to compact, with a small footprint so the next
+    // prompt still reaches the warning even if those turns are archived.
+    for (let i = 0; i < 4; i++) await app.turn(`Warm up ${i}.`);
+    const first = app.snapshot().sessionId!;
+    const ping = await app.turnAt(WIDE_MODEL, 0.5);
+    assert.match(ping.notice ?? "", /50%.*natural break/);
+    const soft = await app.turnAt(WIDE_MODEL, 0.6);
+    assert.equal(soft.tokens, 60_000);
+    assert.equal(soft.notice, undefined);
+    const warning = await app.turnAt(WIDE_MODEL, 0.8, 300);
+    assert.match(warning.notice ?? "", /80%.*final handoff/);
+    await app.handoffFrom(first);
+    assert.deepEqual([...app.effects.values()].map((text) => text.split(":")[0]), ["Handoff complete"],
+      `the handoff must precede any automatic compaction (turn starts: ${ping.tokens}, ${soft.tokens}, ${warning.tokens} tokens)`);
+  });
+
+  it("R2-6: manual /fresh and plan-complete copy the original text without a citation", async (t) => {
+    const app = await startHandoffApp(t, { modesEnabled: true });
+    app.actions().pickMode("plan");
+    await waitFor(() => app.snapshot().mode === "plan", "plan mode");
+    await app.turn("Draft the first plan.");
+    const first = app.snapshot().sessionId;
+    assert.ok(first);
+    app.actions().pickPlanComplete("continue");
+    await waitFor(() => !app.snapshot().modals.includes("planComplete"), "plan picker dismissed");
+    app.actions().runCommand("/fresh");
+    await waitFor(() => !!app.snapshot().sessionId && app.snapshot().sessionId !== first, "manual fresh session");
+    assert.deepEqual(app.clipboard, [HANDOFF]);
+
+    const manual = await app.turn("Draft the next plan.");
+    assert.equal(manual.history.find((m) => m.role === "user")?.content, HANDOFF, "manual /fresh seeds uncited text");
+    assert.ok(app.snapshot().modals.includes("planComplete"));
+    app.actions().pickPlanComplete("edit");
+    assert.deepEqual(app.clipboard, [HANDOFF, HANDOFF]);
+    await waitFor(() => app.snapshot().mode === "edit" && !app.snapshot().turnRunning, "plan execution session");
   });
 });

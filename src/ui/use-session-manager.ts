@@ -144,6 +144,8 @@ export interface SessionManagerDeps {
   setCfg: React.Dispatch<React.SetStateAction<AutopilotConfig | null>>;
   /** The saved global model; switching sessions must not overwrite it. */
   defaultModelRef: React.MutableRefObject<string>;
+  /** Clear App's delivery state when replacing the conversation. */
+  resetHandoffNotices: () => void;
   /** Stable key generator for event-list items. */
   mkKey: () => string;
 }
@@ -369,6 +371,7 @@ export function useSessionManager(deps: SessionManagerDeps): SessionManager {
         const loaded = checkpointId ? await loadSessionFromCheckpoint(filePath, checkpointId) : null;
         const file = loaded ? loaded.file : await loadSession(filePath);
 
+        d.resetHandoffNotices();
         d.messagesRef.current = file.messages;
         // Restoring a checkpoint of the current session discards the turns
         // that ended after it: a negative signal for those turns.
@@ -556,6 +559,7 @@ export function useSessionManager(deps: SessionManagerDeps): SessionManager {
     continuedFromRef.current = null;
     setTerminalTitle("autopilot");
     const d = depsRef.current;
+    d.resetHandoffNotices();
     // A new session starts on the saved global model, not one explicitly
     // selected for the session that just ended. An automatic free-tier
     // fallback stays in place: it protects the saved choice on disk.

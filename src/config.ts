@@ -282,9 +282,8 @@ export interface AutopilotConfig {
    *  (`autoFreshPingShare` / `autoFreshWarningShare`); this setting only drives
    *  the one-time /fresh suggestion when a long session is resumed. */
   autoFreshSuggestionTurns?: number;
-  /** If false, opt out of the automatic context handoff: at the fill warning the
-   *  session checkpoints and compaction handles exhaustion instead. The handoff
-   *  is the default when this is unset. Default: true. */
+  /** If false, opt out of the context-fill handoff and its notices; compaction
+   *  handles that context pressure instead. Default: true. */
   autoFreshEnabled?: boolean;
   /** Context-fill share at which the in-conversation handoff ping is delivered. Default: 0.5. */
   autoFreshPingShare?: number;

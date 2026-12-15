@@ -45,6 +45,13 @@ describe("turnNudges", () => {
     assert.strictEqual(turnNudges({ ...base, estimatedTokens: undefined }).fresh, null);
   });
 
+  it("suppresses both handoff notices only on explicit opt-out", () => {
+    for (const [estimatedTokens, fresh] of [[500, "ping"], [800, "warning"]] as const) {
+      assert.deepStrictEqual(turnNudges({ ...base, turn: 15, estimatedTokens, autoFreshEnabled: false }), { initTip: true, fresh: null });
+      assert.strictEqual(turnNudges({ ...base, estimatedTokens }).fresh, fresh);
+    }
+  });
+
   it("honors tunable shares", () => {
     assert.strictEqual(turnNudges({ ...base, estimatedTokens: 600, shares: { ping: 0.7 } }).fresh, null);
     assert.strictEqual(turnNudges({ ...base, estimatedTokens: 700, shares: { ping: 0.7 } }).fresh, "ping");

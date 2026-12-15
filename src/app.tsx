@@ -490,6 +490,11 @@ function App({
     setSessionUsage,
     setCfg,
     defaultModelRef,
+    resetHandoffNotices: () => {
+      pingDeliveredRef.current = false;
+      warningDeliveredRef.current = false;
+      pendingHandoffRef.current = null;
+    },
     mkKey,
   });
   const {
@@ -1528,13 +1533,14 @@ function App({
       // Occasional /init tip; for auto/edit sessions, the context-fill handoff
       // trigger (50% ping / 80% warning) replaces the old turn-count trigger.
       if (!retry) turnCounterRef.current += 1;
-      const budgetTokens = cfg ? effectiveInputBudget(cfg.model) : undefined;
+      const budgetTokens = effectiveInputBudget(overrideModel ?? cfg.model);
       const estimatedTokens = estimatePromptTokens(messagesRef.current);
       const nudges = turnNudges({
         turn: turnCounterRef.current,
         hasContextFile: ["AGENTS.md", "KIMI.md", "KIMIFLARE.md", "AGENT.md"].some((name) => existsSync(join(process.cwd(), name))),
         contextStale: kimiMdStale,
         mode: modeRef.current,
+        autoFreshEnabled: cfg.autoFreshEnabled,
         estimatedTokens,
         budgetTokens,
         pingDelivered: pingDeliveredRef.current,
@@ -1879,10 +1885,9 @@ function App({
                 autoCompactionDeps(turnId),
               );
               if (tokensAfterAggressive !== null && tokensAfterAggressive > (cfg?.autoFreshTokenThreshold ?? 2_000_000)) {
-                const budget = cfg ? effectiveInputBudget(cfg.model) : 0;
                 await runHandoffNow({
                   trigger: "warning",
-                  fill: budget > 0 ? tokensAfterAggressive / budget : 1,
+                  fill: tokensAfterAggressive / budgetTokens,
                   notice: "",
                   checkpointAtBreak: true,
                   transitionAtBreak: true,

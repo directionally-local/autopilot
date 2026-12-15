@@ -27,6 +27,8 @@ export interface TurnNudgeInput {
   /** The stale-context notice was already shown (it says the same thing, louder). */
   contextStale: boolean;
   mode: Mode;
+  /** Unset means enabled; only an explicit false suppresses handoff notices. */
+  autoFreshEnabled?: boolean;
   /** Estimated prompt tokens for the turn about to start. */
   estimatedTokens?: number;
   /** Effective input budget for the active model, in tokens. */
@@ -55,7 +57,7 @@ export function turnFill(input: Pick<TurnNudgeInput, "estimatedTokens" | "budget
 export function turnNudges(input: TurnNudgeInput): TurnNudges {
   const initTip = input.turn % INIT_TIP_EVERY_TURNS === 0 && input.hasContextFile && !input.contextStale;
   // The handoff is the auto/edit path; plan mode has its own plan handoff.
-  if (input.mode !== "auto" && input.mode !== "edit") return { initTip, fresh: null };
+  if (input.autoFreshEnabled === false || (input.mode !== "auto" && input.mode !== "edit")) return { initTip, fresh: null };
   const trigger: HandoffTrigger = handoffTrigger(turnFill(input), input.shares);
   if (trigger === "none") return { initTip, fresh: null };
   // The warning supersedes a ping that was not delivered yet.
