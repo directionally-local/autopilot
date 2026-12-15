@@ -1,5 +1,19 @@
 # Changelog
 
+## [3.39.0](https://github.com/directionally-local/autopilot/compare/v3.38.1...v3.39.0) (2026-12-15)
+
+
+### Features
+
+* **tools:** refuse to read, list or send credentials in every mode (ENG-426) ([#1366](https://github.com/directionally-local/autopilot/issues/1366)) ([0230bcc](https://github.com/directionally-local/autopilot/commit/0230bcc849c599507ec151dad8de55c4837d15d3))
+
+
+### Bug Fixes
+
+* **code-mode:** never load TypeScript from the project under edit (ENG-419) ([#1360](https://github.com/directionally-local/autopilot/issues/1360)) ([55a6943](https://github.com/directionally-local/autopilot/commit/55a6943a99a96c8d96a97434d9b459d54ab0ca96))
+* **import:** keep [@imports](https://github.com/imports) inside their own tree (ENG-421) ([#1364](https://github.com/directionally-local/autopilot/issues/1364)) ([a604ac9](https://github.com/directionally-local/autopilot/commit/a604ac9b0a2ac2b7fc317dbe1b15411ee5d0491b))
+* **mcp:** a project's MCP servers start only after /mcp approve (ENG-420) ([#1363](https://github.com/directionally-local/autopilot/issues/1363)) ([a7deff1](https://github.com/directionally-local/autopilot/commit/a7deff1bb3afbf1d98ecb598aac26a78d57d5791))
+
 ## [3.38.1](https://github.com/directionally-local/autopilot/compare/v3.38.0...v3.38.1) (2026-12-12)
 
 
