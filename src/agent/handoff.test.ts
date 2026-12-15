@@ -182,12 +182,19 @@ describe("runHandoff ordering", () => {
     assert.match(notice!, /compaction/);
   });
 
-  it("criterion 6: an empty summary also falls back to compaction with a notice", async () => {
-    const d = deps({ inTurnSummary: null, fallbackSummary: async () => null });
+  it("criterion 6: an empty fallback surfaces the failure before compaction", async () => {
+    const d = deps({ inTurnSummary: null });
+    d.fallbackSummary = async () => {
+      d.calls.push("fallback");
+      return null;
+    };
     const outcome = await runHandoff(d);
     assert.equal(outcome.kind, "compaction");
-    assert.ok(d.calls.includes("compact"));
-    assert.ok(d.calls.some((c) => c.startsWith("notify:error:") && /Handoff failed/.test(c)));
+    assert.deepEqual(d.calls, [
+      "checkpoint", "fallback",
+      "notify:error:Handoff failed: no summary was produced. Falling back to compaction.",
+      "compact",
+    ]);
   });
 
   it("criterion 6: a successful handoff never runs compaction", async () => {

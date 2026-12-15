@@ -844,10 +844,8 @@ function App({
     });
 
   /**
-   * Run the handoff at the natural break: checkpoint the old session, then —
-   * when the plan says to transition — the in-turn handoff, else the fallback
-   * summary, else compaction. Compaction never runs while a handoff is in
-   * progress or has succeeded for the same exhaustion event.
+   * Checkpoint at the natural break, then follow the plan. For a transition,
+   * runHandoff owns fallback compaction and reports summary failure first.
    */
   const runHandoffNow = async (plan: HandoffTurnPlan): Promise<void> => {
     try {
@@ -1854,23 +1852,17 @@ function App({
               const plan = pendingHandoffRef.current;
               pendingHandoffRef.current = null;
 
-              // The 50% ping: the checkpoint is written here, when the
-              // iteration has ended naturally — never mid-iteration.
-              if (plan && !plan.transitionAtBreak) {
+              if (plan) {
+                // A ping only checkpoints. A pending warning owns this
+                // turn's post-turn boundary: skip normal compaction whether
+                // handoff succeeds or runHandoff handles the fallback.
                 await runHandoffNow(plan);
-              }
-
-              // Fresh-first at exhaustion: the 80% warning attempts the
-              // handoff before compaction; compaction runs only if the handoff
-              // fails (runHandoffNow's `compact` dep).
-              if (plan?.transitionAtBreak) {
-                await runHandoffNow(plan);
-                return;
+                if (plan.transitionAtBreak) return;
               }
 
               // Proactive compaction past the model's budget threshold, then an
               // aggressive pass when the history is still huge; if even that
-              // leaves it above the absolute backstop, hand off (fresh-first).
+              // leaves it above the absolute backstop, hand off.
               const tokensAfterAggressive = await compactAfterTurn(
                 {
                   getMessages: () => messagesRef.current,

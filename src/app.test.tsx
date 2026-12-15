@@ -18,7 +18,7 @@ import { renderAppWithBridge, type Cfg } from "./app.js";
 import { projectCommandsDir } from "./commands/loader.js";
 import { setSessionModelFallback } from "./config.js";
 import { getModelOrInfer, registerUserModels } from "./models/registry.js";
-import { listSessions, saveSession } from "./sessions.js";
+import { listSessions, loadSession, saveSession, sessionsDir } from "./sessions.js";
 import type { AppActions, AppSnapshot } from "./ui/app-bridge.js";
 import { replaceQueuedPrompt, replaceUserPromptEvent } from "./ui/app-helpers.js";
 import type { ChatEvent } from "./ui/view-types.js";
@@ -211,7 +211,10 @@ async function startHandoffApp(t: TestContext, cfg: Partial<Cfg> = {}, commandMo
       snapshot = s;
       revision++;
       for (const event of s.events) {
-        if (event.kind === "info" && /^(?:Handoff complete:|auto-compacted:)/.test(event.text)) effects.set(event.key, event.text);
+        if (event.kind !== "info") continue;
+        if (event.text.startsWith("auto-compacted")) effects.set(event.key, "auto-compacted");
+        else if (event.text.startsWith("Handoff complete:")) effects.set(event.key, "Handoff complete");
+        else if (event.text.startsWith("[context handoff]") && event.text.includes("final handoff")) effects.set(event.key, "warning");
       }
     },
   }, { hasUpdate: false, localVersion: null, latestVersion: null });
@@ -328,22 +331,39 @@ describe("interactive context handoff", () => {
     });
   }
 
-  it("R2-5: hands off before compaction across 50%, 60%, and 80%", async (t) => {
+  it("R2-5: hands off before post-turn compaction on the warning turn", async (t) => {
     const app = await startHandoffApp(t);
     // Enough older turns to compact, with a small footprint so the next
     // prompt still reaches the warning even if those turns are archived.
     for (let i = 0; i < 4; i++) await app.turn(`Warm up ${i}.`);
     const first = app.snapshot().sessionId!;
     const ping = await app.turnAt(WIDE_MODEL, 0.5);
+    assert.equal(ping.tokens, 50_000);
     assert.match(ping.notice ?? "", /50%.*natural break/);
     const soft = await app.turnAt(WIDE_MODEL, 0.6);
     assert.equal(soft.tokens, 60_000);
     assert.equal(soft.notice, undefined);
+    await waitFor(() => app.effects.size > 0, "60% turn's archive");
+    assert.deepEqual([...app.effects.values()], ["auto-compacted"]);
+
     const warning = await app.turnAt(WIDE_MODEL, 0.8, 300);
     assert.match(warning.notice ?? "", /80%.*final handoff/);
-    await app.handoffFrom(first);
-    assert.deepEqual([...app.effects.values()].map((text) => text.split(":")[0]), ["Handoff complete"],
-      `the handoff must precede any automatic compaction (turn starts: ${ping.tokens}, ${soft.tokens}, ${warning.tokens} tokens)`);
+    assert.ok(warning.tokens >= 80_000 && warning.tokens < 81_000);
+    assert.equal(warning.history.filter((m) => m.role === "user").length, 5, "a normal pass would have another turn to archive");
+    const second = await app.handoffFrom(first);
+    // A follow-up waits for all warning-turn housekeeping before extending the new session.
+    await app.turn("Verify the continuation.");
+    assert.deepEqual([...app.effects.values()], ["auto-compacted", "warning", "Handoff complete"],
+      `the warning turn must hand off without another post-turn archive (turn starts: ${ping.tokens}, ${soft.tokens}, ${warning.tokens} tokens)`);
+
+    const cited = `Continued from session: ${first}\n\n${HANDOFF}`;
+    assert.deepEqual(app.clipboard, [cited]);
+    const saved = await loadSession(join(sessionsDir(), `${second}.json`));
+    assert.equal(saved.continuedFrom, first);
+    assert.equal(saved.messages.find((m) => m.role === "user")?.content, cited);
+    const source = await loadSession(join(sessionsDir(), `${first}.json`));
+    assert.ok(source.checkpoints?.some((c) => c.label === "pre-fresh auto-save" && c.turnIndex === warning.history.length),
+      "the handoff checkpoints the warning turn's history before switching sessions");
   });
 
   it("R2-6: manual /fresh and plan-complete copy the original text without a citation", async (t) => {
