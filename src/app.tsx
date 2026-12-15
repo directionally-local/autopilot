@@ -100,7 +100,7 @@ import { classifyTurnFailure, createTurnCallbacks, settleTurnEvents } from "./ui
 import { continuePrompt, type WhereYouLeftOff } from "./ui/resume-summary.js";
 import { buildPromptContent, expandCustomCommand, turnReasoningEffort } from "./ui/prepare-prompt.js";
 import { expandSkillCommand, listInvocableSkills, pickerSkills } from "./skills/invoke.js";
-import { INIT_TIP, turnNudges } from "./ui/turn-nudges.js";
+import { freshSuggestion, INIT_TIP, turnNudges } from "./ui/turn-nudges.js";
 import { classifyNextMessage, makeTurnId } from "./trace/index.js";
 import { toOpenAIToolDefs } from "./tools/registry.js";
 import { distillSessionPlan } from "./agent/distill.js";
@@ -122,6 +122,7 @@ import {
   capEvents,
   CONTEXT_LIMIT,
   costLookupFromConfig,
+  DEFAULT_AUTO_FRESH_SUGGESTION_TURNS,
   makePrefixMessages,
   mkAssistantId,
   mkKey,
@@ -1529,7 +1530,7 @@ function App({
       }
 
       // Occasional /init tip; for auto/edit sessions, the context-fill handoff
-      // trigger (50% ping / 80% warning) replaces the old turn-count trigger.
+      // trigger (50% ping / 80% warning) and the long-session /fresh suggestion.
       if (!retry) turnCounterRef.current += 1;
       const budgetTokens = effectiveInputBudget(overrideModel ?? cfg.model);
       const estimatedTokens = estimatePromptTokens(messagesRef.current);
@@ -1538,6 +1539,8 @@ function App({
         hasContextFile: ["AGENTS.md", "KIMI.md", "KIMIFLARE.md", "AGENT.md"].some((name) => existsSync(join(process.cwd(), name))),
         contextStale: kimiMdStale,
         mode: modeRef.current,
+        freshAfterTurns: cfg?.autoFreshSuggestionTurns ?? DEFAULT_AUTO_FRESH_SUGGESTION_TURNS,
+        freshSuggested: freshSuggestedRef.current,
         autoFreshEnabled: cfg.autoFreshEnabled,
         estimatedTokens,
         budgetTokens,
@@ -1565,6 +1568,12 @@ function App({
         messagesRef.current.push({ role: "system", content: plan.notice });
         setEvents((e) => [...e, { kind: "info", key: mkKey(), text: plan.notice.split("\n")[0]! }]);
         pendingHandoffRef.current = plan;
+      }
+      // The long-session suggestion: a manual /fresh prompt, shown once per
+      // session and only before either fill notice has been delivered.
+      if (nudges.suggestFresh) {
+        freshSuggestedRef.current = true;
+        setEvents((e) => [...e, { kind: "info", key: mkKey(), text: freshSuggestion(turnCounterRef.current) }]);
       }
 
       responseMetaRef.current = null;

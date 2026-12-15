@@ -386,4 +386,85 @@ describe("interactive context handoff", () => {
     assert.deepEqual(app.clipboard, [HANDOFF, HANDOFF]);
     await waitFor(() => app.snapshot().mode === "edit" && !app.snapshot().turnRunning, "plan execution session");
   });
+
+  it("suggests /fresh in a long session below fill, once, and the fill ping still arrives", async (t) => {
+    const app = await startHandoffApp(t, { autoFreshSuggestionTurns: 2 });
+    const suggestions = () =>
+      app.snapshot().events.flatMap((e) => (e.kind === "info" && e.text.startsWith("Session has run for") ? [e.text] : []));
+    await app.turn("Start the session.");
+    assert.deepEqual(suggestions(), [], "a short session gets no suggestion");
+    await app.turn("Keep going.");
+    assert.equal(suggestions().length, 1, "the long session suggests /fresh");
+    assert.match(suggestions()[0]!, /^Session has run for 2 turns\./);
+    await app.turn("Keep going again.");
+    assert.equal(suggestions().length, 1, "the suggestion is shown once per session");
+    // The suggestion fired first; the fill ping still fires when reached.
+    assert.match((await app.turnAt(WIDE_MODEL, 0.5)).notice ?? "", /50%.*natural break/);
+    assert.equal(suggestions().length, 1);
+  });
+
+  it("suppresses the suggestion once the fill ping has been delivered", async (t) => {
+    const app = await startHandoffApp(t, { autoFreshSuggestionTurns: 3 });
+    await app.turn("Start the session.");
+    assert.match((await app.turnAt(WIDE_MODEL, 0.5)).notice ?? "", /50%.*natural break/);
+    await app.turn("Keep going.");
+    assert.deepEqual(app.snapshot().events.filter((e) => e.kind === "info" && e.text.startsWith("Session has run for")), [],
+      "the delivered ping suppresses the turn-count suggestion");
+  });
+
+  it("autoFreshEnabled: false silences the suggestion and the fill notices", async (t) => {
+    const app = await startHandoffApp(t, { autoFreshSuggestionTurns: 2, autoFreshEnabled: false });
+    await app.turn("Start the session.");
+    await app.turn("Keep going.");
+    assert.deepEqual(app.snapshot().events.filter((e) => e.kind === "info" && e.text.startsWith("Session has run for")), [],
+      "the opt-out suppresses the turn-count suggestion");
+    assert.equal((await app.turnAt(WIDE_MODEL, 0.5)).notice, undefined, "no ping on the opt-out");
+    assert.equal((await app.turnAt(WIDE_MODEL, 0.8)).notice, undefined, "no warning on the opt-out");
+  });
+
+  it("autoFreshEnabled: false suppresses the resume /fresh notice", async (t) => {
+    const app = await startHandoffApp(t, { autoFreshSuggestionTurns: 2, autoFreshEnabled: false });
+    const timestamp = new Date().toISOString();
+    await saveSession({
+      id: "resume-optout-fixture", model: WIDE_MODEL, provider: "openrouter", cwd: process.cwd(),
+      createdAt: timestamp, updatedAt: timestamp,
+      messages: [
+        { role: "user", content: "first request" },
+        { role: "assistant", content: "ok" },
+        { role: "user", content: "second request" },
+        { role: "assistant", content: "done" },
+      ],
+    });
+    const resume = (await listSessions(200, process.cwd())).find((s) => s.id === "resume-optout-fixture");
+    assert.ok(resume);
+    app.actions().pickResume(resume);
+    await waitFor(() => app.snapshot().sessionId === resume.id, "resumed session");
+    await waitFor(() => app.snapshot().sessionUsage != null, "resume flow finished");
+    assert.deepEqual(
+      app.snapshot().events.flatMap((e) => (e.kind === "info" && e.text.startsWith("This session has") ? [e.text] : [])),
+      [], "the opt-out suppresses the resume /fresh notice");
+  });
+
+  it("shows the resume /fresh notice above threshold when the opt-out is not set", async (t) => {
+    const app = await startHandoffApp(t, { autoFreshSuggestionTurns: 2 });
+    const timestamp = new Date().toISOString();
+    await saveSession({
+      id: "resume-notice-fixture", model: WIDE_MODEL, provider: "openrouter", cwd: process.cwd(),
+      createdAt: timestamp, updatedAt: timestamp,
+      messages: [
+        { role: "user", content: "first request" },
+        { role: "assistant", content: "ok" },
+        { role: "user", content: "second request" },
+        { role: "assistant", content: "done" },
+      ],
+    });
+    const resume = (await listSessions(200, process.cwd())).find((s) => s.id === "resume-notice-fixture");
+    assert.ok(resume);
+    app.actions().pickResume(resume);
+    await waitFor(() => app.snapshot().sessionId === resume.id, "resumed session");
+    await waitFor(() => app.snapshot().sessionUsage != null, "resume flow finished");
+    const notices = app.snapshot().events.flatMap((e) => (e.kind === "info" && e.text.startsWith("This session has") ? [e.text] : []));
+    assert.equal(notices.length, 1, "the notice is shown when the opt-out is not set");
+    assert.match(notices[0]!, /^This session has 4 turns\. .*Run \/fresh to continue with a summarized state/);
+  });
 });

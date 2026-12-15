@@ -280,9 +280,10 @@ export interface AutopilotConfig {
   /** Turn count at which Autopilot suggests /fresh in auto/edit mode. 0 = disabled. Default: 30.
    *  @deprecated The auto-fresh trigger is the context-fill trigger
    *  (`autoFreshPingShare` / `autoFreshWarningShare`); this setting only drives
-   *  the one-time /fresh suggestion when a long session is resumed. */
+   *  the /fresh suggestions for long and resumed sessions. */
   autoFreshSuggestionTurns?: number;
-  /** If false, opt out of the context-fill handoff and its notices; compaction
+  /** If false, opt out of the context-fill handoff and every fresh-related
+   *  notice (including the long-session /fresh suggestion); compaction
    *  handles that context pressure instead. Default: true. */
   autoFreshEnabled?: boolean;
   /** Context-fill share at which the in-conversation handoff ping is delivered. Default: 0.5. */

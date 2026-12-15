@@ -467,6 +467,7 @@ export function useSessionManager(deps: SessionManagerDeps): SessionManager {
         if (!checkpointId) {
           const threshold = d.cfg?.autoFreshSuggestionTurns ?? DEFAULT_AUTO_FRESH_SUGGESTION_TURNS;
           if (
+            d.cfg?.autoFreshEnabled !== false &&
             threshold > 0 &&
             nonSystemCount >= threshold &&
             (d.mode === "auto" || d.mode === "edit")
