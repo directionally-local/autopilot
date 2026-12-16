@@ -65,6 +65,7 @@ it("DL starts with a saved public-http config: status and tour render; first req
       mkKey: () => "startup", memoryManagerRef, sessionStartRecallRef: { current: null },
       setKimiMdStale: () => {}, customCommandsRef: { current: [] },
       setCustomCommandsVersion: () => commandsLoaded(),
+      skillsRef: { current: [] }, setSkillsVersion: () => {},
     }));
     await loaded;
     assert.equal(memoryManagerRef.current, null, "blocked model work is not initialized");
