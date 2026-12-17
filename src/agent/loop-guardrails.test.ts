@@ -1,6 +1,6 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert";
-import { runAgentTurn, AgentLoopError, _resetSessionWebFetchHistoryForTests, isSleepPollCommand, type AgentTurnOpts, type GuardrailEvent } from "./loop.js";
+import { runAgentTurn, AgentLoopError, _resetSessionWebFetchHistoryForTests, isSleepPollCommand, filesNamedInPrompt, isLookupOnlyCode, EXPLORATION_BUDGET, EXPLORATION_GRACE, type AgentTurnOpts, type GuardrailEvent } from "./loop.js";
 import type { ToolExecutor, ToolResult } from "../tools/executor.js";
 import type { ChatMessage } from "./messages.js";
 import type { HooksManager } from "../hooks/manager.js";
@@ -10,6 +10,10 @@ import { _resetModelProfileOverridesForTests, configureModelProfiles } from "../
 
 // These turns pass a session id; keep their JSONL transcripts out of the real sessions dir.
 process.env.KIMIFLARE_TRANSCRIPT = "0";
+// A host custom endpoint in the developer's shell would make the loop probe
+// local context length with fetch, consuming a scripted model response.
+delete process.env.AUTOPILOT_BASE_URL;
+delete process.env.KIMIFLARE_BASE_URL;
 
 // Code Mode needs the optional isolated-vm sandbox; those tests skip without it.
 const NO_SANDBOX = (await secureSandboxUnavailableReason()) ?? false;
@@ -900,6 +904,165 @@ describe("sleep-poll nudge", () => {
     const nudged = toolResults.filter((result) => String(result.content).includes("job_wait"));
     assert.equal(nudged.length, 1);
     assert.match(String(nudged[0]!.content), /3 consecutive sleep\/poll steps/);
+    assertNoDanglingToolCalls(opts.messages);
+  });
+});
+
+describe("exploration budget guardrail", () => {
+  const GREP_TOOL: ToolSpec = {
+    name: "grep",
+    description: "Search files.",
+    parameters: { type: "object", properties: { pattern: { type: "string" } }, required: ["pattern"] },
+    needsPermission: false,
+    run: async () => "ok",
+  };
+  const WRITE_TOOL: ToolSpec = {
+    name: "write",
+    description: "Write a file.",
+    parameters: {
+      type: "object",
+      properties: { path: { type: "string" }, content: { type: "string" } },
+      required: ["path", "content"],
+    },
+    needsPermission: false,
+    run: async () => "ok",
+  };
+  const grep = (n: number): Step => ({ tool: "grep", args: { pattern: `p${n}` } });
+  const write: Step = { tool: "write", args: { path: "src/foo.ts", content: "export {};\n" } };
+  const withPrompt = (opts: AgentTurnOpts, content: string): AgentTurnOpts => {
+    opts.messages[1] = { role: "user", content };
+    return opts;
+  };
+
+  it("filesNamedInPrompt extracts paths, strips line suffixes, dedupes and ignores URLs", () => {
+    const prompt =
+      "Update services/free/src/campaign-readout.ts and apps/x/y.ts:12. " +
+      "Also see services/free/src/campaign-readout.ts, https://example.com/a.ts, and Node.js.";
+    assert.deepStrictEqual(filesNamedInPrompt(prompt), [
+      "services/free/src/campaign-readout.ts",
+      "apps/x/y.ts",
+    ]);
+  });
+
+  it("isLookupOnlyCode recognizes lookup-only scripts and rejects mutating ones", () => {
+    assert.strictEqual(isLookupOnlyCode('const r = await api.read({ path: "a.ts" }); console.log(r)'), true);
+    assert.strictEqual(
+      isLookupOnlyCode(
+        'const a = await api.read({ path: "a.ts" }); const b = await api.grep({ pattern: "x" }); console.log(a, b)',
+      ),
+      true,
+    );
+    assert.strictEqual(isLookupOnlyCode('await api.write({ path: "a.ts", content: "x" })'), false);
+    assert.strictEqual(isLookupOnlyCode('await api.edit({ path: "a.ts", old_string: "a", new_string: "b" })'), false);
+    assert.strictEqual(isLookupOnlyCode('await api.bash({ command: "ls" })'), false);
+    assert.strictEqual(
+      isLookupOnlyCode('await api.read({ path: "a.ts" }); await api.write({ path: "a.ts", content: "x" })'),
+      false,
+    );
+  });
+
+  it("nudges, then refuses lookups after budget+grace, and a write resets", async () => {
+    const steps: Step[] = [];
+    for (let i = 1; i <= EXPLORATION_BUDGET + EXPLORATION_GRACE; i++) steps.push(grep(i));
+    steps.push(grep(99)); // refused
+    steps.push(write);
+    steps.push(grep(100)); // executes after reset
+    steps.push({ text: "done" });
+    scriptModel(steps);
+    const { executor, runs } = fakeExecutor();
+    const events: GuardrailEvent[] = [];
+    const toolResults: ToolResult[] = [];
+    const opts = withPrompt(
+      baseOpts(executor, events, { headless: true, tools: [GREP_TOOL, WRITE_TOOL] }),
+      "Update src/foo.ts to do X",
+    );
+    opts.callbacks.onToolResult = (result) => toolResults.push(result);
+
+    await runAgentTurn(opts);
+
+    const explorationEvents = events.filter(
+      (e): e is Extract<GuardrailEvent, { kind: "exploration_nudge" }> => e.kind === "exploration_nudge",
+    );
+    assert.ok(explorationEvents.some((e) => e.blocked === false), "nudge event should fire");
+    assert.ok(explorationEvents.some((e) => e.blocked === true), "blocked event should fire");
+    for (const e of explorationEvents) {
+      assert.ok(e.files.includes("src/foo.ts"));
+      assert.match(e.message, /src\/foo\.ts/);
+    }
+    assert.ok(
+      opts.messages.some(
+        (m) =>
+          m.role === "system" &&
+          String(m.content).includes("read-only lookups without editing") &&
+          String(m.content).includes("src/foo.ts"),
+      ),
+      "nudge system message should reach the model",
+    );
+    const refused = toolResults.find((r) => String(r.content).includes("Exploration budget exhausted"));
+    assert.ok(refused, "a lookup past budget+grace should be refused");
+    assert.strictEqual(refused!.ok, false);
+    assert.strictEqual(refused!.guardrail, true);
+    assert.strictEqual(refused!.errorCode, "exploration_budget");
+    // 11 lookups + write + post-reset grep executed; the refused grep did not.
+    assert.strictEqual(runs.length, EXPLORATION_BUDGET + EXPLORATION_GRACE + 2);
+    assert.ok(!runs.some((args) => args.includes("p99")), "refused grep must not execute");
+    assert.ok(runs.some((args) => args.includes("p100")), "grep after write must execute");
+    assertNoDanglingToolCalls(opts.messages);
+  });
+
+  it("does not nudge non-headless turns", async () => {
+    const steps: Step[] = [];
+    for (let i = 1; i <= EXPLORATION_BUDGET + EXPLORATION_GRACE + 1; i++) steps.push(grep(i));
+    steps.push({ text: "done" });
+    scriptModel(steps);
+    const { executor, runs } = fakeExecutor();
+    const events: GuardrailEvent[] = [];
+    const opts = withPrompt(
+      baseOpts(executor, events, { tools: [GREP_TOOL, WRITE_TOOL] }),
+      "Update src/foo.ts to do X",
+    );
+
+    await runAgentTurn(opts);
+
+    assert.strictEqual(events.filter((e) => e.kind === "exploration_nudge").length, 0);
+    assert.strictEqual(runs.length, EXPLORATION_BUDGET + EXPLORATION_GRACE + 1);
+    assertNoDanglingToolCalls(opts.messages);
+  });
+
+  it("does not nudge headless prompts without file paths", async () => {
+    const steps: Step[] = [];
+    for (let i = 1; i <= EXPLORATION_BUDGET + EXPLORATION_GRACE + 1; i++) steps.push(grep(i));
+    steps.push({ text: "done" });
+    scriptModel(steps);
+    const { executor, runs } = fakeExecutor();
+    const events: GuardrailEvent[] = [];
+    const opts = baseOpts(executor, events, { headless: true, tools: [GREP_TOOL, WRITE_TOOL] });
+
+    await runAgentTurn(opts);
+
+    assert.strictEqual(events.filter((e) => e.kind === "exploration_nudge").length, 0);
+    assert.strictEqual(runs.length, EXPLORATION_BUDGET + EXPLORATION_GRACE + 1);
+    assertNoDanglingToolCalls(opts.messages);
+  });
+
+  it("a successful write before the budget resets the counter and prevents the nudge", async () => {
+    const steps: Step[] = [];
+    for (let i = 1; i <= EXPLORATION_BUDGET - 1; i++) steps.push(grep(i));
+    steps.push(write);
+    for (let i = 1; i <= EXPLORATION_BUDGET - 1; i++) steps.push(grep(100 + i));
+    steps.push({ text: "done" });
+    scriptModel(steps);
+    const { executor, runs } = fakeExecutor();
+    const events: GuardrailEvent[] = [];
+    const opts = withPrompt(
+      baseOpts(executor, events, { headless: true, tools: [GREP_TOOL, WRITE_TOOL] }),
+      "Update src/foo.ts to do X",
+    );
+
+    await runAgentTurn(opts);
+
+    assert.strictEqual(events.filter((e) => e.kind === "exploration_nudge").length, 0);
+    assert.strictEqual(runs.length, (EXPLORATION_BUDGET - 1) * 2 + 1);
     assertNoDanglingToolCalls(opts.messages);
   });
 });

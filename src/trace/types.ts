@@ -194,7 +194,9 @@ export type GuardrailKind =
   /** A step contained only bookkeeping tools; the agent was told to batch them. */
   | "bookkeeping_nudge"
   /** Consecutive lone read/grep/glob steps; the agent was told to batch them. */
-  | "lookup_nudge";
+  | "lookup_nudge"
+  /** The turn spent its exploration budget on read-only lookups. */
+  | "exploration_nudge";
 
 export interface GuardrailPayload {
   kind: GuardrailKind;
