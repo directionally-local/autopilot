@@ -294,8 +294,8 @@ export type GuardrailEvent =
   /** Consecutive lone read/grep/glob steps; the agent was told to batch independent lookups. */
   | { kind: "lookup_nudge"; message: string }
   /** The turn spent its exploration budget on read-only lookups; the agent was
-   *  nudged to edit (blocked: false) or further lookups were refused (blocked: true). */
-  | { kind: "exploration_nudge"; message: string; lookups: number; files: string[]; blocked: boolean };
+   *  nudged to start editing. */
+  | { kind: "exploration_nudge"; message: string; lookups: number; files: string[] };
 
 /** Automatic loop recoveries granted per turn before the turn is wrapped up. */
 export const MAX_LOOP_RECOVERIES = 1;
@@ -324,8 +324,10 @@ export const MAX_LOOKUP_NUDGES = 2;
  *  execute_code script) without a successful write/edit before the harness
  *  nudges the model to start editing. */
 export const EXPLORATION_BUDGET = 8;
-/** Extra lookup-only steps allowed after the nudge before further lookups are refused. */
-export const EXPLORATION_GRACE = 3;
+/** Lookup-only steps between exploration nudges (second nudge at budget + 3). */
+export const EXPLORATION_NUDGE_INTERVAL = 3;
+/** Maximum exploration nudges per turn; a successful write/edit resets both. */
+export const MAX_EXPLORATION_NUDGES = 2;
 
 /** Consecutive sleep/poll steps (a bare `sleep N`, a process or log-file
  *  check, or a job_status call) before the harness nudges the model to job_wait. */
@@ -761,12 +763,10 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
         ? EXPLORATION_BUDGET
         : 0;
   let explorationSteps = 0;
-  let explorationNudged = false;
-  let explorationBlockedNotified = false;
+  let explorationNudges = 0;
   const resetExploration = (): void => {
     explorationSteps = 0;
-    explorationNudged = false;
-    explorationBlockedNotified = false;
+    explorationNudges = 0;
   };
 
   let toolDefs: ReturnType<typeof toOpenAIToolDefs>;
@@ -1695,7 +1695,7 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
     // recorded in the original call order.
 
     type Guarded =
-      | { kind: "blocked"; result: ToolResult; errorCode: string; redirected?: boolean; nudge?: boolean }
+      | { kind: "blocked"; result: ToolResult; errorCode: string; redirected?: boolean }
       | { kind: "code" }
       | { kind: "run"; readRepeat?: number };
 
@@ -1712,41 +1712,6 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
             ok: false,
           },
         };
-      }
-      if (explorationBudget > 0 && explorationSteps >= explorationBudget + EXPLORATION_GRACE) {
-        const codeArg = parseArgsObject(tc.function.arguments).code;
-        const isLookupCall =
-          LOOKUP_TOOLS.has(tc.function.name) ||
-          (tc.function.name === "execute_code" && typeof codeArg === "string" && isLookupOnlyCode(codeArg));
-        if (isLookupCall) {
-          const filesText = explorationFiles.length > 0 ? explorationFiles.join(", ") : "the files in your brief";
-          const content =
-            `Exploration budget exhausted after ${explorationSteps} read-only steps without an edit. ` +
-            `The brief names ${filesText}. Stop reading and make the edit/write now with write or edit (or explain what is blocking you).`;
-          if (!explorationBlockedNotified) {
-            explorationBlockedNotified = true;
-            notifyGuardrail({
-              kind: "exploration_nudge",
-              message: content,
-              lookups: explorationSteps,
-              files: explorationFiles,
-              blocked: true,
-            });
-          }
-          return {
-            kind: "blocked",
-            errorCode: "exploration_budget",
-            nudge: true,
-            result: {
-              tool_call_id: tc.id,
-              name: tc.function.name,
-              content,
-              ok: false,
-              errorCode: "exploration_budget",
-              guardrail: true,
-            },
-          };
-        }
       }
       const priorArgFailure = failedArgSignatures.get(loopSignature);
       if (priorArgFailure) {
@@ -2139,7 +2104,7 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
 
     /** Put a call's outcome in history and on the UI; returns true when a durable run asked to yield. */
     const record = (tc: ToolCall, index: number, loopSignature: string, outcome: Guarded, result: ToolResult): boolean => {
-      const guardrailBlocked = outcome.kind === "blocked" && !outcome.redirected && !outcome.nudge;
+      const guardrailBlocked = outcome.kind === "blocked" && !outcome.redirected;
       if (outcome.kind === "blocked") {
         traceBlocked(tc, result, outcome.errorCode, outcome.redirected === true);
         // A Code Mode redirect is a nudge, not a block: the model retries via execute_code.
@@ -2364,8 +2329,12 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
       resetExploration();
     }
     if (isLookupOnlyIteration(toolCalls)) explorationSteps++;
-    if (explorationBudget > 0 && !explorationNudged && explorationSteps >= explorationBudget) {
-      explorationNudged = true;
+    if (
+      explorationBudget > 0 &&
+      explorationNudges < MAX_EXPLORATION_NUDGES &&
+      explorationSteps >= explorationBudget + explorationNudges * EXPLORATION_NUDGE_INTERVAL
+    ) {
+      explorationNudges++;
       const filesText = explorationFiles.length > 0 ? explorationFiles.join(", ") : "the files in your brief";
       const message =
         `You have spent ${explorationSteps} read-only lookups without editing. ` +
@@ -2376,7 +2345,6 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
         message,
         lookups: explorationSteps,
         files: explorationFiles,
-        blocked: false,
       });
     }
 

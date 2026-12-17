@@ -1,6 +1,6 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert";
-import { runAgentTurn, AgentLoopError, _resetSessionWebFetchHistoryForTests, isSleepPollCommand, filesNamedInPrompt, isLookupOnlyCode, EXPLORATION_BUDGET, EXPLORATION_GRACE, type AgentTurnOpts, type GuardrailEvent } from "./loop.js";
+import { runAgentTurn, AgentLoopError, _resetSessionWebFetchHistoryForTests, isSleepPollCommand, filesNamedInPrompt, isLookupOnlyCode, EXPLORATION_BUDGET, EXPLORATION_NUDGE_INTERVAL, MAX_EXPLORATION_NUDGES, type AgentTurnOpts, type GuardrailEvent } from "./loop.js";
 import type { ToolExecutor, ToolResult } from "../tools/executor.js";
 import type { ChatMessage } from "./messages.js";
 import type { HooksManager } from "../hooks/manager.js";
@@ -961,10 +961,10 @@ describe("exploration budget guardrail", () => {
     );
   });
 
-  it("nudges, then refuses lookups after budget+grace, and a write resets", async () => {
+  it("nudges twice, every lookup still executes, and a write resets", async () => {
+    const lookupCount = EXPLORATION_BUDGET + EXPLORATION_NUDGE_INTERVAL + 3;
     const steps: Step[] = [];
-    for (let i = 1; i <= EXPLORATION_BUDGET + EXPLORATION_GRACE; i++) steps.push(grep(i));
-    steps.push(grep(99)); // refused
+    for (let i = 1; i <= lookupCount; i++) steps.push(grep(i));
     steps.push(write);
     steps.push(grep(100)); // executes after reset
     steps.push({ text: "done" });
@@ -983,36 +983,35 @@ describe("exploration budget guardrail", () => {
     const explorationEvents = events.filter(
       (e): e is Extract<GuardrailEvent, { kind: "exploration_nudge" }> => e.kind === "exploration_nudge",
     );
-    assert.ok(explorationEvents.some((e) => e.blocked === false), "nudge event should fire");
-    assert.ok(explorationEvents.some((e) => e.blocked === true), "blocked event should fire");
+    assert.strictEqual(explorationEvents.length, MAX_EXPLORATION_NUDGES, "exactly two nudges per run of lookups");
+    assert.deepStrictEqual(
+      explorationEvents.map((e) => e.lookups),
+      [EXPLORATION_BUDGET, EXPLORATION_BUDGET + EXPLORATION_NUDGE_INTERVAL],
+    );
     for (const e of explorationEvents) {
       assert.ok(e.files.includes("src/foo.ts"));
       assert.match(e.message, /src\/foo\.ts/);
     }
-    assert.ok(
-      opts.messages.some(
-        (m) =>
-          m.role === "system" &&
-          String(m.content).includes("read-only lookups without editing") &&
-          String(m.content).includes("src/foo.ts"),
-      ),
-      "nudge system message should reach the model",
+    const systemNudges = opts.messages.filter(
+      (m) =>
+        m.role === "system" &&
+        String(m.content).includes("read-only lookups without editing") &&
+        String(m.content).includes("src/foo.ts"),
     );
-    const refused = toolResults.find((r) => String(r.content).includes("Exploration budget exhausted"));
-    assert.ok(refused, "a lookup past budget+grace should be refused");
-    assert.strictEqual(refused!.ok, false);
-    assert.strictEqual(refused!.guardrail, true);
-    assert.strictEqual(refused!.errorCode, "exploration_budget");
-    // 11 lookups + write + post-reset grep executed; the refused grep did not.
-    assert.strictEqual(runs.length, EXPLORATION_BUDGET + EXPLORATION_GRACE + 2);
-    assert.ok(!runs.some((args) => args.includes("p99")), "refused grep must not execute");
+    assert.strictEqual(systemNudges.length, MAX_EXPLORATION_NUDGES, "both nudges should reach the model");
+    assert.ok(
+      !toolResults.some((r) => String(r.content).includes("Exploration budget exhausted")),
+      "no lookup is refused",
+    );
+    const executions = lookupCount + 1 + 1;
+    assert.strictEqual(runs.length, executions);
     assert.ok(runs.some((args) => args.includes("p100")), "grep after write must execute");
     assertNoDanglingToolCalls(opts.messages);
   });
 
   it("does not nudge non-headless turns", async () => {
     const steps: Step[] = [];
-    for (let i = 1; i <= EXPLORATION_BUDGET + EXPLORATION_GRACE + 1; i++) steps.push(grep(i));
+    for (let i = 1; i <= EXPLORATION_BUDGET + EXPLORATION_NUDGE_INTERVAL + 1; i++) steps.push(grep(i));
     steps.push({ text: "done" });
     scriptModel(steps);
     const { executor, runs } = fakeExecutor();
@@ -1025,13 +1024,13 @@ describe("exploration budget guardrail", () => {
     await runAgentTurn(opts);
 
     assert.strictEqual(events.filter((e) => e.kind === "exploration_nudge").length, 0);
-    assert.strictEqual(runs.length, EXPLORATION_BUDGET + EXPLORATION_GRACE + 1);
+    assert.strictEqual(runs.length, EXPLORATION_BUDGET + EXPLORATION_NUDGE_INTERVAL + 1);
     assertNoDanglingToolCalls(opts.messages);
   });
 
   it("does not nudge headless prompts without file paths", async () => {
     const steps: Step[] = [];
-    for (let i = 1; i <= EXPLORATION_BUDGET + EXPLORATION_GRACE + 1; i++) steps.push(grep(i));
+    for (let i = 1; i <= EXPLORATION_BUDGET + EXPLORATION_NUDGE_INTERVAL + 1; i++) steps.push(grep(i));
     steps.push({ text: "done" });
     scriptModel(steps);
     const { executor, runs } = fakeExecutor();
@@ -1041,7 +1040,7 @@ describe("exploration budget guardrail", () => {
     await runAgentTurn(opts);
 
     assert.strictEqual(events.filter((e) => e.kind === "exploration_nudge").length, 0);
-    assert.strictEqual(runs.length, EXPLORATION_BUDGET + EXPLORATION_GRACE + 1);
+    assert.strictEqual(runs.length, EXPLORATION_BUDGET + EXPLORATION_NUDGE_INTERVAL + 1);
     assertNoDanglingToolCalls(opts.messages);
   });
 
