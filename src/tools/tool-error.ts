@@ -46,6 +46,8 @@ export type ToolErrorCode =
   /** A guard rejected the call (sandbox policy, size cap, …). Not
    *  retryable. */
   | "policy_rejection"
+  /** The exploration budget was exhausted; the model must edit or explain. */
+  | "exploration_budget"
   /** Catch-all for errors with no obvious classification. Not retryable
    *  by default. */
   | "unknown";
@@ -76,6 +78,7 @@ const RECOVERABLE_DEFAULT: Record<ToolErrorCode, boolean> = {
   transient_failure: true,
   not_found: false,
   policy_rejection: false,
+  exploration_budget: false,
   unknown: false,
 };
 

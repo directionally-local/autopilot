@@ -163,6 +163,10 @@ export interface AgentTurnOpts extends LlmAuth {
    *  guardrail warns once, then ends the turn. Default MAX_STALL_ITERATIONS
    *  (50). Set to 0 to disable. */
   stallIterations?: number;
+  /** Consecutive lookup-only tool iterations without a successful write/edit
+   *  before the exploration guardrail nudges the model to start editing.
+   *  Default EXPLORATION_BUDGET when headless and the prompt names files; 0 disables. */
+  explorationBudget?: number;
   /** Cumulative prompt token budget. When exceeded, a final synthesis turn is run and then BudgetExhaustedError is thrown. */
   maxInputTokens?: number;
   /** Intent classification result for this turn, for telemetry. */
@@ -288,7 +292,10 @@ export type GuardrailEvent =
   /** A step contained only bookkeeping tools; the agent was told to batch them with real work. */
   | { kind: "bookkeeping_nudge"; message: string }
   /** Consecutive lone read/grep/glob steps; the agent was told to batch independent lookups. */
-  | { kind: "lookup_nudge"; message: string };
+  | { kind: "lookup_nudge"; message: string }
+  /** The turn spent its exploration budget on read-only lookups; the agent was
+   *  nudged to edit (blocked: false) or further lookups were refused (blocked: true). */
+  | { kind: "exploration_nudge"; message: string; lookups: number; files: string[]; blocked: boolean };
 
 /** Automatic loop recoveries granted per turn before the turn is wrapped up. */
 export const MAX_LOOP_RECOVERIES = 1;
@@ -313,6 +320,13 @@ export const MAX_BOOKKEEPING_NUDGES = 2;
 /** Per-turn cap on lookup-batching reminders (see loneLookupStreak below). */
 export const MAX_LOOKUP_NUDGES = 2;
 
+/** Consecutive lookup-only tool iterations (read/grep/glob, or a lookup-only
+ *  execute_code script) without a successful write/edit before the harness
+ *  nudges the model to start editing. */
+export const EXPLORATION_BUDGET = 8;
+/** Extra lookup-only steps allowed after the nudge before further lookups are refused. */
+export const EXPLORATION_GRACE = 3;
+
 /** Consecutive sleep/poll steps (a bare `sleep N`, a process or log-file
  *  check, or a job_status call) before the harness nudges the model to job_wait. */
 export const SLEEP_POLL_THRESHOLD = 3;
@@ -336,6 +350,38 @@ export function sleepPollNudge(streak: number): string {
     "Do not sleep or poll in a loop: call job_wait with the job_id to block until the job finishes (or times out) " +
     "and return its exit code and output tail."
   );
+}
+
+const PROMPT_FILE_EXTENSIONS = "tsx|ts|jsx|js|mjs|cjs|json|md|py|sh|rs|go|yaml|yml|toml|css|html|sql|txt";
+const PROMPT_FILE_PATH_RE = new RegExp(
+  `(?<![\\w./-])(?:\\.{0,2}\\/)?(?:[\\w.@~-]+\\/)+[\\w.@~-]+\\.(?:${PROMPT_FILE_EXTENSIONS})(?::\\d+(?::\\d+)?)?(?![\\w/])`,
+  "g",
+);
+
+/** File paths named in a prompt/brief: tokens with at least one `/` and a
+ *  known file extension, optionally followed by `:line` or `:line:col`.
+ *  URLs are ignored; duplicates are removed preserving order; capped at 12. */
+export function filesNamedInPrompt(prompt: string): string[] {
+  const withoutUrls = prompt.replace(/\bhttps?:\/\/\S+/gi, " ");
+  const seen = new Set<string>();
+  const files: string[] = [];
+  for (const match of withoutUrls.matchAll(PROMPT_FILE_PATH_RE)) {
+    const path = match[0].replace(/:\d+(?::\d+)?$/, "");
+    if (seen.has(path)) continue;
+    seen.add(path);
+    files.push(path);
+    if (files.length >= 12) break;
+  }
+  return files;
+}
+
+/** True when a Code Mode script only calls lookup APIs (read/grep/glob) and at
+ *  least one of them. Any write/edit/bash or other api.* call makes it false. */
+export function isLookupOnlyCode(script: string): boolean {
+  const calls = [...script.matchAll(/api\.(\w+)\s*\(/g)].map((m) => m[1]!);
+  if (calls.length === 0) return false;
+  const lookup = new Set(["read", "grep", "glob"]);
+  return calls.some((name) => lookup.has(name)) && calls.every((name) => lookup.has(name));
 }
 
 /** Once the transient reminders for a turn are exhausted, this note is appended
@@ -704,6 +750,24 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
   const preTurn = await prepareTurn(opts);
   const { lastUserPrompt, delegationDirective, skillResult, memoryRecallDebug, memoryRecalledCount, preTurnMs } = preTurn;
   const userPromptPreview = lastUserPrompt.slice(0, 200);
+  // Exploration budget: a headless brief that names files should edit them,
+  // not spend the whole turn reading. Active only for headless turns whose
+  // prompt names at least one file, unless the host overrides the budget.
+  const explorationFiles = filesNamedInPrompt(lastUserPrompt);
+  const explorationBudget =
+    opts.explorationBudget !== undefined && Number.isFinite(opts.explorationBudget)
+      ? Math.max(0, Math.floor(opts.explorationBudget))
+      : opts.headless === true && explorationFiles.length > 0
+        ? EXPLORATION_BUDGET
+        : 0;
+  let explorationSteps = 0;
+  let explorationNudged = false;
+  let explorationBlockedNotified = false;
+  const resetExploration = (): void => {
+    explorationSteps = 0;
+    explorationNudged = false;
+    explorationBlockedNotified = false;
+  };
 
   let toolDefs: ReturnType<typeof toOpenAIToolDefs>;
   let codeModeApiString = "";
@@ -888,6 +952,17 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
    *  full model request — TTFT on the whole context — per file, when the
    *  independent calls could have gone out in one parallel response. */
   const LOOKUP_TOOLS = new Set(["read", "grep", "glob"]);
+  /** A tool iteration that only looked things up: all direct read/grep/glob
+   *  calls, or a single execute_code script that only calls api.read/grep/glob. */
+  const isLookupOnlyIteration = (calls: ToolCall[]): boolean => {
+    if (calls.length === 0) return false;
+    if (calls.every((tc) => LOOKUP_TOOLS.has(tc.function.name))) return true;
+    if (calls.length === 1 && calls[0]!.function.name === "execute_code") {
+      const code = parseArgsObject(calls[0]!.function.arguments).code;
+      return typeof code === "string" && isLookupOnlyCode(code);
+    }
+    return false;
+  };
   /** Consecutive lone-lookup steps seen this turn, nudges given, reminder.
    *  lastLookupKey dedupes re-reads of the same target: those are pagination
    *  loops (handled by the read-pages guardrail), not batchable lookups. */
@@ -1620,7 +1695,7 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
     // recorded in the original call order.
 
     type Guarded =
-      | { kind: "blocked"; result: ToolResult; errorCode: string; redirected?: boolean }
+      | { kind: "blocked"; result: ToolResult; errorCode: string; redirected?: boolean; nudge?: boolean }
       | { kind: "code" }
       | { kind: "run"; readRepeat?: number };
 
@@ -1637,6 +1712,41 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
             ok: false,
           },
         };
+      }
+      if (explorationBudget > 0 && explorationSteps >= explorationBudget + EXPLORATION_GRACE) {
+        const codeArg = parseArgsObject(tc.function.arguments).code;
+        const isLookupCall =
+          LOOKUP_TOOLS.has(tc.function.name) ||
+          (tc.function.name === "execute_code" && typeof codeArg === "string" && isLookupOnlyCode(codeArg));
+        if (isLookupCall) {
+          const filesText = explorationFiles.length > 0 ? explorationFiles.join(", ") : "the files in your brief";
+          const content =
+            `Exploration budget exhausted after ${explorationSteps} read-only steps without an edit. ` +
+            `The brief names ${filesText}. Stop reading and make the edit/write now with write or edit (or explain what is blocking you).`;
+          if (!explorationBlockedNotified) {
+            explorationBlockedNotified = true;
+            notifyGuardrail({
+              kind: "exploration_nudge",
+              message: content,
+              lookups: explorationSteps,
+              files: explorationFiles,
+              blocked: true,
+            });
+          }
+          return {
+            kind: "blocked",
+            errorCode: "exploration_budget",
+            nudge: true,
+            result: {
+              tool_call_id: tc.id,
+              name: tc.function.name,
+              content,
+              ok: false,
+              errorCode: "exploration_budget",
+              guardrail: true,
+            },
+          };
+        }
       }
       const priorArgFailure = failedArgSignatures.get(loopSignature);
       if (priorArgFailure) {
@@ -1870,6 +1980,10 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
       });
       if (servedNewPage) codeModeProgress.add(loopSignature);
       else codeModeProgress.delete(loopSignature);
+      if (sandboxResult.toolCalls.some((stc) => stc.ok && (stc.name === "edit" || stc.name === "write"))) {
+        iterationMadeProgress = true;
+        resetExploration();
+      }
       // Repeated sandbox crashes turn Code Mode off for the session: switch
       // this turn to direct tools now (the notice came with the result's warnings).
       if (sandboxResult.crashed && codeMode && codeModeCrashDisabledReason(opts.sessionId)) {
@@ -2025,7 +2139,7 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
 
     /** Put a call's outcome in history and on the UI; returns true when a durable run asked to yield. */
     const record = (tc: ToolCall, index: number, loopSignature: string, outcome: Guarded, result: ToolResult): boolean => {
-      const guardrailBlocked = outcome.kind === "blocked" && !outcome.redirected;
+      const guardrailBlocked = outcome.kind === "blocked" && !outcome.redirected && !outcome.nudge;
       if (outcome.kind === "blocked") {
         traceBlocked(tc, result, outcome.errorCode, outcome.redirected === true);
         // A Code Mode redirect is a nudge, not a block: the model retries via execute_code.
@@ -2085,6 +2199,7 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
         // repeat of the reads that preceded the change.
         if (result.ok && (tc.function.name === "edit" || tc.function.name === "write")) {
           iterationMadeProgress = true;
+          resetExploration();
           const touched = parseArgsObject(tc.function.arguments).path;
           if (typeof touched === "string") readPages.delete(touched);
         }
@@ -2244,7 +2359,26 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
     // Mid-turn user input (steering) lands at the tool boundary.
     appendPendingInput();
 
-    if (iterationMadeProgress) lastProgressIter = totalIter;
+    if (iterationMadeProgress) {
+      lastProgressIter = totalIter;
+      resetExploration();
+    }
+    if (isLookupOnlyIteration(toolCalls)) explorationSteps++;
+    if (explorationBudget > 0 && !explorationNudged && explorationSteps >= explorationBudget) {
+      explorationNudged = true;
+      const filesText = explorationFiles.length > 0 ? explorationFiles.join(", ") : "the files in your brief";
+      const message =
+        `You have spent ${explorationSteps} read-only lookups without editing. ` +
+        `Your brief names ${filesText}. Stop exploring and make the edit/write now (use write/edit), then verify.`;
+      opts.messages.push({ role: "system", content: message });
+      notifyGuardrail({
+        kind: "exploration_nudge",
+        message,
+        lookups: explorationSteps,
+        files: explorationFiles,
+        blocked: false,
+      });
+    }
 
     // Batching guardrail: a step whose only tool calls were bookkeeping
     // (tasks_set / memory writes) spent a full model round trip — TTFT on the
