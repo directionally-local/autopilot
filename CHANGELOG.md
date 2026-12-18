@@ -1,5 +1,13 @@
 # Changelog
 
+## [3.40.1](https://github.com/directionally-local/autopilot/compare/v3.40.0...v3.40.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* **permissions:** deny git --continue/--skip and gh pr create behind leading flags (ENG-447) ([#1374](https://github.com/directionally-local/autopilot/issues/1374)) ([26a2e25](https://github.com/directionally-local/autopilot/commit/26a2e2532c9667dab99024ed664630a22e61ba96))
+* **print:** reject empty -p prompts, gate git writes/PRs, report commands run (ENG-447) ([#1372](https://github.com/directionally-local/autopilot/issues/1372)) ([07c2c7f](https://github.com/directionally-local/autopilot/commit/07c2c7fc3a2a33e4516c4a475723f40d0acf0947))
+
 ## [3.40.0](https://github.com/directionally-local/autopilot/compare/v3.39.0...v3.40.0) (2026-12-17)
 
 
