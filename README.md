@@ -274,6 +274,7 @@ autopilot -p "..." -m openai/gpt-4o-mini
 autopilot -p "summarize PLAN.md"                    # stream answer to stdout
 autopilot -p "fix the failing test"                 # edits files and runs commands, as the TUI does
 autopilot -p "..." --dangerously-allow-all          # also approve what would need a person
+autopilot -p "..." --allow-git-write                # allow git commit/push/merge and opening PRs
 autopilot -p "..." --reasoning                      # include chain-of-thought in stderr
 ```
 
@@ -292,6 +293,7 @@ because no one can answer:
 | A `PermissionRequest` hook answers | the hook decides | approved |
 | Reading or writing credentials (`read`/`grep`, or `write`/`edit`, on `~/.ssh` incl. `authorized_keys`, `~/.aws`, Autopilot's config, `.env`, `/proc/*/environ`, …; the TUI's auto mode approves these). Bash commands that write there (`>> ~/.ssh/authorized_keys`) aren't recognised yet | denied, unless an `allow` rule for that tool names that exact path (`"read": { "~/.aws/credentials": "allow" }`, `"write": { ".env": "allow" }`); broad rules and hooks don't count | approved |
 | Irreversible action (guardrails: `git reset --hard`, `terraform destroy`, force push, …) | denied, unless a rule names that exact action | same: the flag doesn't cover it |
+| Git write commands and PR creation (`git commit`, `git push`, `git merge`, `git rebase`, `git cherry-pick`, `git revert`, `git tag <name>`, `git am`, `git reset --hard`, `gh pr create`, `github_create_pr`) | **denied** unless `--allow-git-write` is passed; broad rules and hooks don't count (read-only git commands run as usual) | approved |
 
 With the modes feature flag on (`modesEnabled`), the TUI starts in `edit` mode and asks before
 mutating tools, so print mode denies them too unless a rule, a hook or the flag approves.
@@ -323,6 +325,11 @@ For `45`, the reason goes to stderr in `text` mode, to an `unfinished` field in 
 question check is deliberately narrow: the last non-empty line of the final reply, outside a code
 block and ignoring trailing markdown, quotes and closing brackets, ends with `?`. A reply that
 ends with a statement, such as "Let me know if you need anything else.", counts as finished.
+
+**Commands run.** A run reports the shell commands it actually executed (`bash` and `job_start`
+calls that ran; denied calls are left out): in `text` mode as an `autopilot: commands run (N):`
+block on stderr, in `json` as the `commands` array, and in `stream-json` in the `done` event.
+An empty `-p ""` prompt exits with code 2 before the run starts.
 
 ### Run tasks on your own server
 

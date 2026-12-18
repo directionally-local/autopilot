@@ -75,7 +75,7 @@ Tests never touch the real home. scripts/test-setup.mjs is loaded with `--import
 - Do not copy masking placeholders such as `<redacted>` into source or fixtures. Use an obvious dummy value, or the real fixture pattern the neighbouring tests use.
 - A test must assert something. A test that passes without an assertion is not a test.
 - Never hide a failing command behind a pipe: `cmd | tail` reports `tail`'s exit code, not `cmd`'s. Read exit codes directly.
-- Never push, merge, tag or publish from a headless run; the engineer reviews the diff and runs the git steps.
+- Never push, merge, tag or publish from a headless run; the engineer reviews the diff and runs the git steps. A headless run denies git write commands and PR creation unless started with `--allow-git-write`.
 
 ## Context file behavior
 

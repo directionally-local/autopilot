@@ -12,10 +12,15 @@
  *  1. Irreversible actions (permissions/guardrails.ts): a PermissionRequest
  *     hook may deny; otherwise only a config rule naming that exact action
  *     allows them. --dangerously-allow-all and broad rules never do.
- *  2. --dangerously-allow-all approves everything else, as before.
- *  3. A config rule: "deny" denies, "allow" approves (except step 4), "ask"
- *     means a person decides (step 6).
- *  4. Reads and writes of credentials (util/sensitive-paths.ts: ~/.ssh,
+ *  2. Git write commands and PR creation (permissions/git-write.ts: commit,
+ *     push, merge, rebase, cherry-pick, revert, tag, am, reset --hard,
+ *     gh pr create, github_create_pr) are denied unless --allow-git-write or
+ *     --dangerously-allow-all is set; broad config rules don't allow them.
+ *     Read-only git commands are not affected.
+ *  3. --dangerously-allow-all approves everything else, as before.
+ *  4. A config rule: "deny" denies, "allow" approves (except step 5), "ask"
+ *     means a person decides (step 7).
+ *  5. Reads and writes of credentials (util/sensitive-paths.ts: ~/.ssh,
  *     ~/.aws, Autopilot's config, .env files, /proc/<pid>/environ, …) are
  *     denied unless a config "allow" rule names that exact path. Interactive
  *     auto mode approves them because a person watches the session; print
@@ -24,8 +29,8 @@
  *     Broad allow rules and PermissionRequest hooks don't approve them.
  *     Bash commands are not covered: a command that writes a credentials
  *     path (`echo … >> ~/.ssh/authorized_keys`) isn't recognised yet.
- *  5. A PermissionRequest hook may approve or deny.
- *  6. Interactive mode's own answer: approved unless it would ask a person
+ *  6. A PermissionRequest hook may approve or deny.
+ *  7. Interactive mode's own answer: approved unless it would ask a person
  *     (an "ask" rule, a PreToolUse hook answering "ask", or `edit` mode's
  *     prompt), which is denied.
  */
@@ -37,11 +42,14 @@ import type { Mode } from "../mode.js";
 import { matchPermissionRule } from "../permissions-evaluator.js";
 import { permissionFromHook, toPermissionResult, type PermissionDecisionResult, type PermissionRequest } from "../tools/executor.js";
 import { unattendedDestructiveDecision } from "./guardrails.js";
+import { gitWriteAction } from "./git-write.js";
 import { AUTO_ALLOW, decidePermission } from "./mode-policy.js";
 
 export interface HeadlessPermissionOptions {
   /** --dangerously-allow-all */
   allowAll: boolean;
+  /** --allow-git-write: allow git write commands and PR creation in this headless run. */
+  allowGitWrite?: boolean;
   /** config.json `permissions` */
   rules?: Record<string, PermissionRules>;
   cwd: string;
@@ -50,7 +58,7 @@ export interface HeadlessPermissionOptions {
 }
 
 /** Why a call was decided the way it was. */
-export type HeadlessDecisionReason = "irreversible" | "allow_all" | "config_rule" | "credentials" | "hook" | "mode" | "no_one_to_ask";
+export type HeadlessDecisionReason = "irreversible" | "git_write" | "allow_all" | "config_rule" | "credentials" | "hook" | "mode" | "no_one_to_ask";
 
 export interface HeadlessDecision {
   decision: PermissionDecisionResult;
@@ -115,6 +123,19 @@ export async function decideHeadlessPermission(req: PermissionRequest, opts: Hea
     }
     const { decision, message } = unattendedDestructiveDecision(req, opts.rules, opts.cwd);
     return { decision, reason: "irreversible", notice: message };
+  }
+
+  if (!opts.allowGitWrite && !opts.allowAll) {
+    const action = gitWriteAction(req);
+    if (action !== null) {
+      return {
+        decision: deny(
+          `Permission denied: ${action} writes to git or opens a PR, and headless runs don't do that unless started with --allow-git-write. ${HEADLESS_DENIAL_ADVICE}`,
+        ),
+        reason: "git_write",
+        notice: `[permission denied: ${shown} — headless runs don't run ${action} unless started with --allow-git-write]`,
+      };
+    }
   }
 
   if (opts.allowAll) return { decision: AUTO_ALLOW, reason: "allow_all" };
