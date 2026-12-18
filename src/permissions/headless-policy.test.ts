@@ -378,6 +378,43 @@ describe("headless runs don't commit, push or open PRs without --allow-git-write
     }
   });
 
+  it("denies --continue and --skip, which write, and allows only --abort and --quit", async () => {
+    for (const command of [
+      "git merge --continue",
+      "git rebase --continue",
+      "git cherry-pick --continue",
+      "git revert --continue",
+      "git rebase --skip",
+      "git cherry-pick --skip",
+      "git revert --skip",
+    ]) {
+      const d = await decideHeadlessPermission(bash(command), opts());
+      assert.equal(d.decision.decision, "deny", command);
+      assert.equal(d.reason, "git_write", command);
+    }
+    for (const command of ["git merge --abort", "git merge --quit", "git rebase --abort", "git rebase --quit", "git cherry-pick --abort"]) {
+      assert.equal((await decideHeadlessPermission(bash(command), opts())).decision.decision, "allow", command);
+    }
+  });
+
+  it("denies gh pr create when gh flags come before the subcommand", async () => {
+    for (const command of [
+      "gh -R owner/repo pr create --title x",
+      "gh --repo owner/repo pr create --title x",
+      "gh --repo=owner/repo pr create --title x",
+      "gh -h github.com pr create --title x",
+      "gh --hostname github.com pr create --title x",
+      "gh pr -R owner/repo create --title x",
+    ]) {
+      const d = await decideHeadlessPermission(bash(command), opts());
+      assert.equal(d.decision.decision, "deny", command);
+      assert.equal(d.reason, "git_write", command);
+    }
+    for (const command of ["gh pr list -R owner/repo", "gh -R owner/repo pr view 1", "gh pr status"]) {
+      assert.equal((await decideHeadlessPermission(bash(command), opts())).decision.decision, "allow", command);
+    }
+  });
+
   it("leaves read-only git commands and quoted text alone", async () => {
     for (const command of ["git status", "git log --oneline", "git diff", "git tag -l", "git merge --abort", 'echo "git commit"']) {
       assert.equal((await decideHeadlessPermission(bash(command), opts())).decision.decision, "allow", command);
