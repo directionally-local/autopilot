@@ -1,5 +1,18 @@
 # Changelog
 
+## [3.40.0](https://github.com/directionally-local/autopilot/compare/v3.39.0...v3.40.0) (2026-12-17)
+
+
+### Features
+
+* **agent:** add an exploration budget for headless briefs that name files (ENG-630) ([#1370](https://github.com/directionally-local/autopilot/issues/1370)) ([3775f3a](https://github.com/directionally-local/autopilot/commit/3775f3acb645860e007f508b2e59b0de0a424e61))
+
+
+### Bug Fixes
+
+* **agent:** replace the exploration refusal with a second nudge (ENG-630) ([#1371](https://github.com/directionally-local/autopilot/issues/1371)) ([f8de6eb](https://github.com/directionally-local/autopilot/commit/f8de6eb0e520cb3f04614e1b774c2d5e2228576b))
+* **security:** gate every dlOrigin credential path and complete the audit ([#1248](https://github.com/directionally-local/autopilot/issues/1248)) ([7ef9895](https://github.com/directionally-local/autopilot/commit/7ef9895fc3d516d070e1b6cf3aee213deb99b82e))
+
 ## [3.39.0](https://github.com/directionally-local/autopilot/compare/v3.38.1...v3.39.0) (2026-12-15)
 
 
