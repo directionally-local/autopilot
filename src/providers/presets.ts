@@ -37,6 +37,7 @@ export const PROVIDER_IDS = [
   "fireworks",
   "deepinfra",
   "vercel",
+  "edenai",
   "cloudflare",
   "azure",
   "chatgpt",
@@ -479,6 +480,19 @@ export const PROVIDER_PRESETS: Record<ProviderId, ProviderPreset> = {
     catalog: "models.dev",
     modelsDevId: "vercel",
     compat: { ...OPENAI_COMPAT, reasoningEcho: { content: true, details: false } },
+    capabilities: NO_OPENROUTER_FEATURES,
+  },
+  edenai: {
+    id: "edenai",
+    name: "Eden AI",
+    // OpenAI-compatible gateway; model ids are provider/model (https://www.edenai.co/docs).
+    baseUrl: "https://api.edenai.run/v3",
+    apiKeyEnv: ["EDENAI_API_KEY"],
+    keyRequired: true,
+    defaultModel: "openai/gpt-latest",
+    embedding: null,
+    catalog: "openai-models",
+    compat: { ...OPENAI_COMPAT, maxTokensField: "max_tokens" },
     capabilities: NO_OPENROUTER_FEATURES,
   },
   cloudflare: {
