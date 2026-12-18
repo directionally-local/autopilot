@@ -340,3 +340,53 @@ describe("print mode's policy through the executor", () => {
     assert.deepEqual(ran, []);
   });
 });
+
+describe("headless runs don't commit, push or open PRs without --allow-git-write", () => {
+  const call = (name: string, args: Record<string, unknown>): PermissionRequest => ({ tool: tool(name), args, sessionKey: "k" });
+
+  it("denies git commit, with a reason, notice and advice not to retry", async () => {
+    const d = await decideHeadlessPermission(bash("git commit -m x"), opts());
+    assert.equal(d.decision.decision, "deny");
+    assert.equal(d.reason, "git_write");
+    assert.match(d.decision.message ?? "", /--allow-git-write/);
+    assert.match(d.decision.message ?? "", /do not retry it or ask for permission/);
+    assert.match(d.notice ?? "", /git commit/);
+  });
+
+  it("denies compound commands, global options, hard resets, rebases and gh pr create", async () => {
+    assert.equal((await decideHeadlessPermission(bash("cd sub && git push -u origin feat"), opts())).reason, "git_write");
+    assert.equal((await decideHeadlessPermission(bash("git -C sub rebase main"), opts())).reason, "git_write");
+    const reset = await decideHeadlessPermission(bash("git reset --hard HEAD~1"), opts());
+    assert.equal(reset.reason, "git_write");
+    assert.notEqual(reset.reason, "irreversible");
+    assert.equal((await decideHeadlessPermission(bash("gh pr create --title x"), opts())).reason, "git_write");
+  });
+
+  it("denies github_create_pr and job_start git writes", async () => {
+    const pr = await decideHeadlessPermission(call("github_create_pr", { owner: "o", repo: "r", title: "t", head: "h" }), opts());
+    assert.equal(pr.decision.decision, "deny");
+    assert.equal(pr.reason, "git_write");
+    const job = await decideHeadlessPermission(call("job_start", { command: "git commit -m x" }), opts());
+    assert.equal(job.decision.decision, "deny");
+    assert.equal(job.reason, "git_write");
+  });
+
+  it("allows them with --allow-git-write or --dangerously-allow-all", async () => {
+    for (const allow of [{ allowGitWrite: true }, { allowAll: true }]) {
+      assert.equal((await decideHeadlessPermission(bash("git commit -m x"), opts(allow))).decision.decision, "allow");
+      assert.equal((await decideHeadlessPermission(bash("gh pr create --title x"), opts(allow))).decision.decision, "allow");
+    }
+  });
+
+  it("leaves read-only git commands and quoted text alone", async () => {
+    for (const command of ["git status", "git log --oneline", "git diff", "git tag -l", "git merge --abort", 'echo "git commit"']) {
+      assert.equal((await decideHeadlessPermission(bash(command), opts())).decision.decision, "allow", command);
+    }
+  });
+
+  it("a broad config allow rule does not allow git commit", async () => {
+    const d = await decideHeadlessPermission(bash("git commit -m x"), opts({ rules: { bash: { "**": "allow" } } }));
+    assert.equal(d.decision.decision, "deny");
+    assert.equal(d.reason, "git_write");
+  });
+});

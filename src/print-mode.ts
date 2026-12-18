@@ -49,6 +49,8 @@ export interface PrintModeOpts
   reasoningEffort?: ReasoningEffort;
   prompt: string;
   allowAll: boolean;
+  /** --allow-git-write: permit git write commands and PR creation (default: denied). */
+  allowGitWrite?: boolean;
   showReasoning: boolean;
   coauthor?: boolean;
   coauthorName?: string;
@@ -116,6 +118,8 @@ interface JsonOutput {
   hookFailures?: HookFailureNotice[];
   /** Set when the run didn't finish (exit code 45, print-outcome.ts). */
   unfinished?: UnfinishedRun;
+  /** Shell commands this run actually executed, in order (bash / job_start; denied calls excluded). */
+  commands?: string[];
 }
 
 async function resolveSession(opts: PrintModeOpts): Promise<{ sessionFile: SessionFile; isNew: boolean }> {
@@ -179,6 +183,11 @@ async function resolveFiles(filePatterns: string[], cwd: string): Promise<string
 }
 
 export async function runPrintMode(opts: PrintModeOpts): Promise<void> {
+  if (opts.prompt.trim() === "") {
+    console.error('autopilot: -p needs a non-empty prompt, e.g. autopilot -p "fix the failing test"');
+    process.exitCode = 2;
+    return;
+  }
   const startMs = Date.now();
 
   if (opts.updateResult.hasUpdate) {
@@ -363,6 +372,8 @@ export async function runPrintMode(opts: PrintModeOpts): Promise<void> {
   // What decides whether the run finished (exit code 45, print-outcome.ts).
   const interactiveMode = startMode(opts);
   const deniedCalls: string[] = [];
+  const pendingCommands = new Map<string, { name: string; command: string }>();
+  const executedCommands: string[] = [];
   let finalText = "";
   let offeredPlanOptions = false;
   let turnEnd: TurnEndReason | null = null;
@@ -412,6 +423,16 @@ export async function runPrintMode(opts: PrintModeOpts): Promise<void> {
       }
     },
     onToolCallFinalized: (call) => {
+      if (call.function.name === "bash" || call.function.name === "job_start") {
+        try {
+          const args = JSON.parse(call.function.arguments) as { command?: unknown };
+          if (typeof args.command === "string") {
+            pendingCommands.set(call.id, { name: call.function.name, command: args.command });
+          }
+        } catch {
+          /* ignore */
+        }
+      }
       if (format === "text") {
         process.stderr.write(`\x1b[2m[tool ${call.function.name}(${call.function.arguments})]\x1b[0m\n`);
       } else if (format === "json") {
@@ -428,6 +449,10 @@ export async function runPrintMode(opts: PrintModeOpts): Promise<void> {
     },
     onToolResult: (result) => {
       if (result.denied) deniedCalls.push(result.name);
+      if (!result.denied) {
+        const pending = pendingCommands.get(result.tool_call_id);
+        if (pending && pending.name === result.name) executedCommands.push(pending.command);
+      }
       if (format === "text") {
         const snippet = result.content.length > 400 ? result.content.slice(0, 400) + "..." : result.content;
         process.stderr.write(`\x1b[2m[result: ${snippet.replace(/\n/g, " ⏎ ")}]\x1b[0m\n`);
@@ -494,6 +519,7 @@ export async function runPrintMode(opts: PrintModeOpts): Promise<void> {
       // Interactive mode's policy with no one to ask (permissions/headless-policy.ts).
       const { decision, reason, notice } = await decideHeadlessPermission(req, {
         allowAll: opts.allowAll,
+        ...(opts.allowGitWrite ? { allowGitWrite: true } : {}),
         ...(opts.permissions ? { rules: opts.permissions } : {}),
         cwd,
         mode: interactiveMode,
@@ -633,13 +659,23 @@ export async function runPrintMode(opts: PrintModeOpts): Promise<void> {
     jsonOutput.unfinished = unfinished;
   }
 
+  jsonOutput.commands = executedCommands;
   if (format === "text") {
     process.stdout.write("\n");
     if (unfinished) process.stderr.write(`\x1b[33mautopilot: ${unfinished.message}\x1b[0m\n`);
+    if (executedCommands.length > 0) {
+      process.stderr.write(`\x1b[2mautopilot: commands run (${executedCommands.length}):\x1b[0m\n`);
+      for (const command of executedCommands) process.stderr.write(`\x1b[2m  $ ${command}\x1b[0m\n`);
+    }
   } else if (format === "json") {
     process.stdout.write(JSON.stringify(jsonOutput, null, 2) + "\n");
   } else if (format === "stream-json") {
     if (unfinished) emitStreamJson("unfinished", { ...unfinished });
-    emitStreamJson("done", { sessionId: sessionFile.id, durationMs: jsonOutput.durationMs, ...(unfinished ? { code: unfinished.code } : {}) });
+    emitStreamJson("done", {
+      sessionId: sessionFile.id,
+      durationMs: jsonOutput.durationMs,
+      commands: executedCommands,
+      ...(unfinished ? { code: unfinished.code } : {}),
+    });
   }
 }

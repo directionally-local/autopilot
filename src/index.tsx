@@ -28,6 +28,7 @@ program
   // parseable so old scripts don't break; it's ignored with a notice.
   .addOption(new Option("--cloud", "(retired) legacy cloud mode").hideHelp())
   .option("--dangerously-allow-all", "print mode: also approve calls that would need a person, overriding config rules and hooks (edits and recoverable commands don't need it; credentials reads and writes need it or a rule naming the exact path; irreversible actions need a rule naming them exactly)")
+  .option("--allow-git-write", "print mode: allow git commit/push/merge and opening pull requests (headless runs deny them by default)")
   .addOption(new Option("--worker-profile <profile>", "internal worker permission profile").hideHelp())
   .option("--reasoning", "include reasoning in stdout (print mode only)")
   .option("--thinking", "alias for --reasoning")
@@ -1056,6 +1057,7 @@ const opts = program.opts<{
   model?: string;
   cloud?: boolean;
   dangerouslyAllowAll?: boolean;
+  allowGitWrite?: boolean;
   workerProfile?: string;
   reasoning?: boolean;
   thinking?: boolean;
@@ -1143,6 +1145,11 @@ async function main() {
   if (opts.on !== undefined || positionalTask.length > 0) {
     await runRemoteTask();
     return;
+  }
+
+  if (opts.print !== undefined && opts.print.trim() === "") {
+    console.error('autopilot: -p needs a non-empty prompt, e.g. autopilot -p "fix the failing test"');
+    process.exit(2);
   }
 
   // dl.new's personal install command: its one-time code signs this machine in to the free tier
@@ -1253,6 +1260,7 @@ async function main() {
       model,
       prompt: opts.print,
       allowAll: !!opts.dangerouslyAllowAll,
+      allowGitWrite: !!opts.allowGitWrite,
       showReasoning: !!(opts.reasoning || opts.thinking),
       codeMode: cfg.codeMode,
       continueOnLimit: !!opts.continueOnLimit,
@@ -1414,6 +1422,8 @@ async function startSimpleView(cfg: AutopilotConfig | null, sessionId: string | 
           model,
           prompt,
           allowAll: false,
+          // The simple view is an interactive session, not a headless run.
+          allowGitWrite: true,
           showReasoning: !!(opts.reasoning || opts.thinking),
           codeMode: cfg.codeMode,
           continueOnLimit: !!opts.continueOnLimit,
