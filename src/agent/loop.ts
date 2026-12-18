@@ -377,6 +377,30 @@ export function filesNamedInPrompt(prompt: string): string[] {
   return files;
 }
 
+const NO_EDITS_PATTERNS: RegExp[] = [
+  // "do not edit any file", "don't modify any files", "never change source code"
+  /\b(?:do not|don't|never|must not|mustn't)\s+(?:edit|modify|change|touch|write(?:\s+to)?|create|delete)\s+(?:any\s+)?(?:files?|code|source|anything)\b(?!\s+(?:outside|except|other than|besides|beyond|unless|in\s|under\s))/i,
+  // "do not make any edits/changes", "don't apply any changes"
+  /\b(?:do not|don't)\s+(?:make|apply)\s+any\s+(?:edits|changes|modifications)\b/i,
+  // "no edits expected", "no file edits", "no changes required"
+  /\bno\s+(?:file\s+)?edits\s+(?:expected|needed|required)\b/i,
+  /\bno\s+file\s+edits\b/i,
+  /\bno\s+(?:file\s+|code\s+)?changes\s+(?:expected|needed|required)\b/i,
+  // "without editing/modifying/changing files"
+  /\bwithout\s+(?:editing|modifying|changing|touching|writing)\b/i,
+  // "read-only review/task/brief/analysis/run/audit/report", "review-only"
+  /\bread[-\s]?only\s+(?:review|task|brief|analysis|run|audit|report)\b/i,
+  /\breview[-\s]only\b/i,
+];
+
+/** True when a headless brief explicitly declares that it expects no file
+ *  edits ("do not edit any file", "read-only review", "no edits expected", ...).
+ *  Such a turn is a lookup task: it is not nudged to edit and the no-file-change
+ *  stall guardrail does not apply (the hard iteration ceiling still bounds it). */
+export function promptDeclaresNoEdits(prompt: string): boolean {
+  return NO_EDITS_PATTERNS.some((re) => re.test(prompt));
+}
+
 /** True when a Code Mode script only calls lookup APIs (read/grep/glob) and at
  *  least one of them. Any write/edit/bash or other api.* call makes it false. */
 export function isLookupOnlyCode(script: string): boolean {
@@ -393,6 +417,11 @@ export function isLookupOnlyCode(script: string): boolean {
 export const BOOKKEEPING_RESULT_NOTE =
   "[harness] This step contained only plan/memory bookkeeping — a full model request spent on no substantive work. " +
   "Fold updates like this into the same response as a substantive tool call (or your final answer); do not give bookkeeping its own step.";
+
+/** Appended to a duplicate read's result when the same read was already made
+ *  in the same model step (batch). */
+export const DUPLICATE_READ_NOTE =
+  "[autopilot] This is the same read you already made in this step; the result above is the whole answer. Do not repeat it — work from that result, or request a specific offset/limit slice if you need a region.";
 export class BudgetExhaustedError extends Error {
   constructor(message = "Cumulative input token budget exhausted") {
     super(message);
@@ -756,10 +785,11 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
   // not spend the whole turn reading. Active only for headless turns whose
   // prompt names at least one file, unless the host overrides the budget.
   const explorationFiles = filesNamedInPrompt(lastUserPrompt);
+  const noEditsExpected = opts.headless === true && promptDeclaresNoEdits(lastUserPrompt);
   const explorationBudget =
     opts.explorationBudget !== undefined && Number.isFinite(opts.explorationBudget)
       ? Math.max(0, Math.floor(opts.explorationBudget))
-      : opts.headless === true && explorationFiles.length > 0
+      : opts.headless === true && !noEditsExpected && explorationFiles.length > 0
         ? EXPLORATION_BUDGET
         : 0;
   let explorationSteps = 0;
@@ -850,6 +880,24 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
   // per-file cursor always moves forward, and it is cleared when that file is
   // edited so "edit, then re-read to verify" is never treated as a repeat.
   const readPages = new Map<string, number>();
+  // Per-batch duplicate-read tracking: path → signatures of reads already
+  // served in this model step. A duplicate in the same step gets the same
+  // result as the first read (no paging) with a note; cleared on edit/write.
+  const batchReadsByPath = new Map<string, Set<string>>();
+  const isBatchReadDuplicate = (path: string, readArgs: Record<string, unknown>): boolean => {
+    const signature = stableStringify(readArgs);
+    let seen = batchReadsByPath.get(path);
+    if (!seen) {
+      seen = new Set();
+      batchReadsByPath.set(path, seen);
+    }
+    if (seen.has(signature)) return true;
+    seen.add(signature);
+    return false;
+  };
+  const clearBatchReadsFor = (path: string): void => {
+    batchReadsByPath.delete(path);
+  };
   /**
    * Advance the page cursor for a whole-file read of `path`. Shared by direct
    * `read` calls and `api.read` inside Code Mode (#1080), so both draw on one
@@ -923,14 +971,18 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
   // file (successful write/edit), plus warning windows already granted. A
   // turn that goes `stallIterations` tool calls with no file change is a
   // runaway loop; it gets one warning window, then a final summary.
-  const stallIterations = Math.max(
-    0,
-    Math.floor(
-      opts.stallIterations !== undefined && Number.isFinite(opts.stallIterations)
-        ? opts.stallIterations
-        : MAX_STALL_ITERATIONS,
-    ),
-  );
+  // A read-only brief never edits, so no-file-change is not a stall signal;
+  // the loop guardrail and hard iteration ceiling still bound the turn.
+  const stallIterations = noEditsExpected
+    ? 0
+    : Math.max(
+        0,
+        Math.floor(
+          opts.stallIterations !== undefined && Number.isFinite(opts.stallIterations)
+            ? opts.stallIterations
+            : MAX_STALL_ITERATIONS,
+        ),
+      );
   let lastProgressIter = 0;
   let stallWarnings = 0;
 
@@ -1140,6 +1192,7 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
     const previousMessages = opts.messages.slice();
     const toolCalls: ToolCall[] = [];
     const toolResults: ToolResult[] = [];
+    batchReadsByPath.clear();
     /** Set when any tool call this iteration successfully changes a file —
      *  the stall guardrail's progress signal. */
     let iterationMadeProgress = false;
@@ -1697,7 +1750,7 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
     type Guarded =
       | { kind: "blocked"; result: ToolResult; errorCode: string; redirected?: boolean }
       | { kind: "code" }
-      | { kind: "run"; readRepeat?: number };
+      | { kind: "run"; readRepeat?: number; duplicateReadInBatch?: string };
 
     /** Guardrails, in order: unavailable tool, repeated call, Code Mode redirect, web-fetch budget. */
     const guard = (tc: ToolCall, loopSignature: string): Guarded => {
@@ -1743,6 +1796,9 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
         const readArgs = parseArgsObject(tc.function.arguments);
         const hasSlice = typeof readArgs.offset === "number" || typeof readArgs.limit === "number";
         const readPath = typeof readArgs.path === "string" ? readArgs.path : "";
+        if (readPath && isBatchReadDuplicate(readPath, readArgs)) {
+          return { kind: "run", duplicateReadInBatch: readPath };
+        }
         if (!hasSlice && readPath) {
           // The cursor, not the window count, governs whole-file reads, so a
           // re-read after an edit is never mistaken for a repeat.
@@ -1890,19 +1946,26 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
       let servedNewPage = false;
       const readCursor: SandboxReadCursor = {
         next: (readArgs) => {
+          if (typeof readArgs.path !== "string" || !readArgs.path) return { page: 0 };
+          if (isBatchReadDuplicate(readArgs.path, readArgs)) {
+            return { page: 0, note: DUPLICATE_READ_NOTE };
+          }
           const hasSlice = typeof readArgs.offset === "number" || typeof readArgs.limit === "number";
-          if (hasSlice || typeof readArgs.path !== "string" || !readArgs.path) return 0;
+          if (hasSlice) return { page: 0 };
           const step = advanceReadPage(readArgs.path);
           if (step.kind === "page") {
             servedNewPage = true;
-            return step.page;
+            return { page: step.page };
           }
           if (step.kind === "first") servedNewPage = true;
           // Past the budget the script gets the reducer's output again and
           // makes no progress, so an identical repeat is a loop once more.
-          return 0;
+          return { page: 0 };
         },
-        invalidate: (path) => readPages.delete(path),
+        invalidate: (path) => {
+          readPages.delete(path);
+          clearBatchReadsFor(path);
+        },
       };
       const code = args.code || "";
       const sandboxStartedAt = performance.now();
@@ -2121,6 +2184,9 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
       if (annotateBookkeeping && BOOKKEEPING_TOOLS.has(tc.function.name)) {
         result = { ...result, content: `${result.content}\n\n${BOOKKEEPING_RESULT_NOTE}` };
       }
+      if (outcome.kind === "run" && outcome.duplicateReadInBatch) {
+        result = { ...result, content: `${result.content}\n\n${DUPLICATE_READ_NOTE}` };
+      }
       // Sleep/poll loop: each `sleep N` (or sleep + ps/proc check) and each
       // job_status snapshot is a full model turn. From the third in a row,
       // point the model at job_wait, which blocks in one call.
@@ -2166,7 +2232,10 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
           iterationMadeProgress = true;
           resetExploration();
           const touched = parseArgsObject(tc.function.arguments).path;
-          if (typeof touched === "string") readPages.delete(touched);
+          if (typeof touched === "string") {
+            readPages.delete(touched);
+            clearBatchReadsFor(touched);
+          }
         }
         if (!result.ok && result.errorCode === "invalid_args") {
           const firstLine = result.content.split("\n").find((line) => line.trim()) ?? result.content;

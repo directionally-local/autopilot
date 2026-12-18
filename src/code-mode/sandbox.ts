@@ -49,8 +49,10 @@ export interface SandboxOptions {
 
 /** Shares the agent loop's whole-file read paging with calls made inside a script. */
 export interface SandboxReadCursor {
-  /** Page to serve for this read: 0 for the reducer's normal output, n > 0 for raw page n. */
-  next(args: Record<string, unknown>): number;
+  /** Result for this read: `page` is 0 for the reducer's normal output, n > 0
+   *  for raw page n; `note`, when set, is appended to the tool result content
+   *  by the sandbox bridge. */
+  next(args: Record<string, unknown>): { page: number; note?: string };
   /** A successful edit/write of `path` starts its paging over. */
   invalidate(path: string): void;
 }
@@ -250,14 +252,18 @@ function makeToolBridge(opts: SandboxOptions, toolCalls: SandboxToolCall[]) {
       const argsObj = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
       const invoke = async (): Promise<ToolResult> => {
         const toolCallId = `code_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-        const readRepeat = tool.name === "read" ? (opts.readCursor?.next(argsObj) ?? 0) : 0;
-        const result = await opts.executor.run(
+        const cursor = tool.name === "read" ? (opts.readCursor?.next(argsObj) ?? { page: 0 }) : { page: 0 };
+        const readRepeat = cursor.page;
+        let result = await opts.executor.run(
           { id: toolCallId, name: tool.name, arguments: JSON.stringify(args ?? {}) },
           opts.askPermission,
           opts.ctx,
           undefined,
           readRepeat > 0 ? { readRepeat } : undefined,
         );
+        if (result.ok && cursor.note) {
+          result = { ...result, content: `${result.content}\n\n${cursor.note}` };
+        }
         if (result.ok && (tool.name === "edit" || tool.name === "write") && typeof argsObj.path === "string") {
           opts.readCursor?.invalidate(argsObj.path);
         }
