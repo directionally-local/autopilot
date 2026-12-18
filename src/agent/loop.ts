@@ -384,10 +384,11 @@ const NO_EDITS_PATTERNS: RegExp[] = [
   /\b(?:do not|don't)\s+(?:make|apply)\s+any\s+(?:edits|changes|modifications)\b/i,
   // "no edits expected", "no file edits", "no changes required"
   /\bno\s+(?:file\s+)?edits\s+(?:expected|needed|required)\b/i,
-  /\bno\s+file\s+edits\b/i,
+  /\bno\s+file\s+edits\b(?!\s+(?:outside|except|other than|besides|beyond|unless|in\s|under\s))/i,
   /\bno\s+(?:file\s+|code\s+)?changes\s+(?:expected|needed|required)\b/i,
-  // "without editing/modifying/changing files"
-  /\bwithout\s+(?:editing|modifying|changing|touching|writing)\b/i,
+  // "without editing/modifying/changing files" — the no-edit object is
+  // required so "without changing the public API" stays an edit brief.
+  /\bwithout\s+(?:editing|modifying|changing|touching|writing)\s+(?:any\s+)?(?:files?|code|source|anything)\b(?!\s+(?:outside|except|other than|besides|beyond|unless|in\s|under\s))/i,
   // "read-only review/task/brief/analysis/run/audit/report", "review-only"
   /\bread[-\s]?only\s+(?:review|task|brief|analysis|run|audit|report)\b/i,
   /\breview[-\s]only\b/i,

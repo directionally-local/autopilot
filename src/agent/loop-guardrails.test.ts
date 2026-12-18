@@ -1048,6 +1048,9 @@ describe("exploration budget guardrail", () => {
     assert.strictEqual(promptDeclaresNoEdits("no edits expected"), true);
     assert.strictEqual(promptDeclaresNoEdits("Update src/foo.ts to do X"), false);
     assert.strictEqual(promptDeclaresNoEdits("do not edit any file outside src/"), false);
+    assert.strictEqual(promptDeclaresNoEdits("update models.ts without changing the public API"), false);
+    assert.strictEqual(promptDeclaresNoEdits("no file edits outside src/"), false);
+    assert.strictEqual(promptDeclaresNoEdits("fix the bug without editing any files"), true);
   });
 
   it("filesNamedInPrompt extracts paths, strips line suffixes, dedupes and ignores URLs", () => {
