@@ -1,6 +1,6 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert";
-import { runAgentTurn, AgentLoopError, _resetSessionWebFetchHistoryForTests, isSleepPollCommand, filesNamedInPrompt, isLookupOnlyCode, EXPLORATION_BUDGET, EXPLORATION_NUDGE_INTERVAL, MAX_EXPLORATION_NUDGES, type AgentTurnOpts, type GuardrailEvent } from "./loop.js";
+import { runAgentTurn, AgentLoopError, _resetSessionWebFetchHistoryForTests, isSleepPollCommand, filesNamedInPrompt, promptDeclaresNoEdits, isLookupOnlyCode, EXPLORATION_BUDGET, EXPLORATION_NUDGE_INTERVAL, MAX_EXPLORATION_NUDGES, type AgentTurnOpts, type GuardrailEvent } from "./loop.js";
 import type { ToolExecutor, ToolResult } from "../tools/executor.js";
 import type { ChatMessage } from "./messages.js";
 import type { HooksManager } from "../hooks/manager.js";
@@ -18,7 +18,10 @@ delete process.env.KIMIFLARE_BASE_URL;
 // Code Mode needs the optional isolated-vm sandbox; those tests skip without it.
 const NO_SANDBOX = (await secureSandboxUnavailableReason()) ?? false;
 
-type Step = { tool: string; args: Record<string, unknown> } | { text: string };
+type Step =
+  | { tool: string; args: Record<string, unknown> }
+  | { text: string }
+  | { batch: Array<{ tool: string; args: Record<string, unknown> }> };
 
 function sse(lines: unknown[]): Response {
   const encoder = new TextEncoder();
@@ -42,6 +45,24 @@ function scriptModel(steps: Step[]): { requests: number } {
       return sse([
         { choices: [{ delta: { content: step.text } }] },
         { choices: [{ finish_reason: "stop" }] },
+      ]);
+    }
+    if ("batch" in step) {
+      return sse([
+        {
+          choices: [
+            {
+              delta: {
+                tool_calls: step.batch.map((call, index) => ({
+                  index,
+                  id: `tc_${state.requests}_${index}`,
+                  function: { name: call.tool, arguments: JSON.stringify(call.args) },
+                })),
+              },
+            },
+          ],
+        },
+        { choices: [{ finish_reason: "tool_calls" }] },
       ]);
     }
     return sse([
@@ -387,6 +408,35 @@ describe("runAgentTurn guardrails (unattended)", () => {
     assertNoDanglingToolCalls(opts.messages);
   });
 
+  it("returns the same outline for a duplicate read in the same batch without paging", async () => {
+    const { executor, readRepeats } = pagingExecutor();
+    const model = scriptModel([
+      {
+        batch: [
+          { tool: "read", args: { path: "src/large.rs" } },
+          { tool: "read", args: { path: "src/large.rs" } },
+        ],
+      },
+      { tool: "read", args: { path: "src/large.rs" } },
+      { text: "Done." },
+    ]);
+    const events: GuardrailEvent[] = [];
+    const toolResults: ToolResult[] = [];
+    const opts = baseOpts(executor, events, { tools: [{ ...READ_TOOL, isReadOnly: true }] });
+    opts.callbacks.onToolResult = (result) => toolResults.push(result);
+
+    await runAgentTurn(opts);
+
+    assert.deepStrictEqual(readRepeats, [0, 0, 1], "in-batch duplicate must not page; next step still pages");
+    assert.deepStrictEqual(events, []);
+    const reads = toolResults.filter((r) => r.name === "read");
+    assert.strictEqual(reads.length, 3);
+    assert.ok(String(reads[1]!.content).startsWith("File outline: preview only"));
+    assert.ok(String(reads[1]!.content).includes("same read you already made in this step"));
+    assert.strictEqual(model.requests, 3);
+    assertNoDanglingToolCalls(opts.messages);
+  });
+
   it("keeps paging a repeated read when other calls are interleaved", async () => {
     // The page cursor is per file, not a sliding-window count: an unrelated
     // call in between must not reset it and hand back the same outline again.
@@ -547,6 +597,64 @@ describe("runAgentTurn guardrails (unattended)", () => {
     assert.deepStrictEqual(readRepeats, [0, 1, 2, 3], "each run of the script advances a page");
     assert.deepStrictEqual(events, []);
     assert.strictEqual(model.requests, 5);
+    assertNoDanglingToolCalls(opts.messages);
+  });
+
+  it("does not page forward for duplicate reads inside one Code Mode script", { skip: NO_SANDBOX }, async () => {
+    const { executor, readRepeats } = pagingExecutor();
+    const code = [
+      'console.log("first", await api.read({ path: "src/large.rs" }));',
+      'console.log("second", await api.read({ path: "src/large.rs" }));',
+      'console.log("other", await api.read({ path: "src/other.rs" }));',
+    ].join(" ");
+    const script = { tool: "execute_code", args: { code } };
+    const followUp = { tool: "execute_code", args: { code: 'console.log(await api.read({ path: "src/large.rs" }));' } };
+    scriptModel([script, followUp, { text: "Done." }]);
+    const events: GuardrailEvent[] = [];
+    const toolResults: ToolResult[] = [];
+    const opts = baseOpts(executor, events, { tools: [{ ...READ_TOOL, isReadOnly: true }], codeMode: true });
+    opts.callbacks.onToolResult = (result) => toolResults.push(result);
+
+    await runAgentTurn(opts);
+
+    assert.deepStrictEqual(readRepeats, [0, 0, 0, 1], "duplicate and other file stay at page 0; next step pages");
+    assert.deepStrictEqual(events, []);
+    const reads = toolResults.filter((r) => r.name === "read");
+    assert.strictEqual(reads.length, 4);
+    assert.ok(String(reads[1]!.content).includes("same read you already made in this step"));
+    assert.ok(!String(reads[2]!.content).includes("same read you already made in this step"));
+    assert.ok(
+      toolResults.some(
+        (r) => r.name === "execute_code" && String(r.content).includes("same read you already made in this step"),
+      ),
+      "script output should carry the duplicate-read note",
+    );
+    assertNoDanglingToolCalls(opts.messages);
+  });
+
+  it("an edit in the same Code Mode script clears duplicate-read tracking for that path", { skip: NO_SANDBOX }, async () => {
+    const { executor, readRepeats } = pagingExecutor();
+    const code =
+      'console.log(await api.read({ path: "src/large.rs" })); ' +
+      'await api.edit({ path: "src/large.rs", old_string: "a", new_string: "b" }); ' +
+      'console.log(await api.read({ path: "src/large.rs" }));';
+    const script = { tool: "execute_code", args: { code } };
+    scriptModel([script, { text: "Done." }]);
+    const events: GuardrailEvent[] = [];
+    const toolResults: ToolResult[] = [];
+    const opts = baseOpts(executor, events, {
+      tools: [{ ...READ_TOOL, isReadOnly: true }, EDIT_TOOL],
+      codeMode: true,
+    });
+    opts.callbacks.onToolResult = (result) => toolResults.push(result);
+
+    await runAgentTurn(opts);
+
+    assert.deepStrictEqual(readRepeats, [0, 0], "the read after the edit is a fresh first read, not a duplicate");
+    assert.deepStrictEqual(events, []);
+    const reads = toolResults.filter((r) => r.name === "read");
+    assert.strictEqual(reads.length, 2);
+    assert.ok(!String(reads[1]!.content).includes("same read you already made in this step"));
     assertNoDanglingToolCalls(opts.messages);
   });
 
@@ -934,6 +1042,17 @@ describe("exploration budget guardrail", () => {
     return opts;
   };
 
+  it("promptDeclaresNoEdits detects read-only briefs and ignores scoped exceptions", () => {
+    assert.strictEqual(promptDeclaresNoEdits("do not edit any file"), true);
+    assert.strictEqual(promptDeclaresNoEdits("read-only review of src/foo.ts"), true);
+    assert.strictEqual(promptDeclaresNoEdits("no edits expected"), true);
+    assert.strictEqual(promptDeclaresNoEdits("Update src/foo.ts to do X"), false);
+    assert.strictEqual(promptDeclaresNoEdits("do not edit any file outside src/"), false);
+    assert.strictEqual(promptDeclaresNoEdits("update models.ts without changing the public API"), false);
+    assert.strictEqual(promptDeclaresNoEdits("no file edits outside src/"), false);
+    assert.strictEqual(promptDeclaresNoEdits("fix the bug without editing any files"), true);
+  });
+
   it("filesNamedInPrompt extracts paths, strips line suffixes, dedupes and ignores URLs", () => {
     const prompt =
       "Update services/free/src/campaign-readout.ts and apps/x/y.ts:12. " +
@@ -1041,6 +1160,64 @@ describe("exploration budget guardrail", () => {
 
     assert.strictEqual(events.filter((e) => e.kind === "exploration_nudge").length, 0);
     assert.strictEqual(runs.length, EXPLORATION_BUDGET + EXPLORATION_NUDGE_INTERVAL + 1);
+    assertNoDanglingToolCalls(opts.messages);
+  });
+
+  it("does not enable exploration nudges or the stall guardrail for a read-only brief", async () => {
+    const steps: Step[] = [];
+    for (let i = 1; i <= 5; i++) steps.push(grep(i));
+    steps.push({ text: "Reviewed." });
+    scriptModel(steps);
+    const { executor, runs } = fakeExecutor();
+    const events: GuardrailEvent[] = [];
+    const opts = withPrompt(
+      baseOpts(executor, events, { headless: true, stallIterations: 3, tools: [GREP_TOOL, WRITE_TOOL] }),
+      "Review src/foo.ts and report; do not edit any file",
+    );
+
+    await runAgentTurn(opts);
+
+    assert.strictEqual(events.filter((e) => e.kind === "loop_stall").length, 0);
+    assert.strictEqual(events.filter((e) => e.kind === "exploration_nudge").length, 0);
+    assert.strictEqual(runs.length, 5);
+    assertNoDanglingToolCalls(opts.messages);
+  });
+
+  it("the same brief without the no-edit phrase still fires the stall guardrail", async () => {
+    const steps: Step[] = [];
+    for (let i = 1; i <= 5; i++) steps.push(grep(i));
+    steps.push({ text: "Reviewed." });
+    scriptModel(steps);
+    const { executor, runs } = fakeExecutor();
+    const events: GuardrailEvent[] = [];
+    const opts = withPrompt(
+      baseOpts(executor, events, { headless: true, stallIterations: 3, tools: [GREP_TOOL, WRITE_TOOL] }),
+      "Review src/foo.ts and report",
+    );
+
+    await runAgentTurn(opts);
+
+    assert.ok(events.some((e) => e.kind === "loop_stall"));
+    assert.strictEqual(runs.length, 5);
+    assertNoDanglingToolCalls(opts.messages);
+  });
+
+  it("does not nudge a read-only brief to edit even past the exploration budget", async () => {
+    const steps: Step[] = [];
+    for (let i = 1; i <= EXPLORATION_BUDGET + 1; i++) steps.push(grep(i));
+    steps.push({ text: "Reviewed." });
+    scriptModel(steps);
+    const { executor, runs } = fakeExecutor();
+    const events: GuardrailEvent[] = [];
+    const opts = withPrompt(
+      baseOpts(executor, events, { headless: true, tools: [GREP_TOOL, WRITE_TOOL] }),
+      "Review src/foo.ts and report; do not edit any file",
+    );
+
+    await runAgentTurn(opts);
+
+    assert.strictEqual(events.filter((e) => e.kind === "exploration_nudge").length, 0);
+    assert.strictEqual(runs.length, EXPLORATION_BUDGET + 1);
     assertNoDanglingToolCalls(opts.messages);
   });
 
