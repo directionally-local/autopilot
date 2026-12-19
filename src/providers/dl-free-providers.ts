@@ -191,7 +191,7 @@ export async function fetchDlServedModels(
     // The served-model list carries the person's token: the same gated helper
     // as the chat path refuses a public http address before the request.
     const res = await gatedFetch(
-      `${dlOrigin(opts.env)}/v1/models`,
+      `${dlOrigin(opts.env, token)}/v1/models`,
       {
         headers: { Accept: "application/json", Authorization: `Bearer ${token}`, "User-Agent": getUserAgent() },
         signal: AbortSignal.timeout(opts.timeoutMs ?? DL_PROVIDERS_TIMEOUT_MS),

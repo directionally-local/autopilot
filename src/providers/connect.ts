@@ -15,13 +15,13 @@ import { fuzzyFilter } from "../util/fuzzy.js";
 import { getPreset, type ProviderId } from "./presets.js";
 import { detectEnvProviders, PrivateHttpWarningTracker, resolveActiveProvider, resolveProviderKey } from "./resolve.js";
 import { checkProviderKey, patchProviderSettings, saveProviderKey, switchProvider } from "./keys.js";
-import { DL_DISCLOSURE, DL_FREE_MODEL, DL_FREE_WEEKLY_TOKENS, dlNotFreeLine, dlPickerHint, formatTokens, type DlDeviceCode } from "./directionally-local.js";
+import { DL_DISCLOSURE, DL_FREE_MODEL, DL_FREE_WEEKLY_TOKENS, dlNotFreeLine, formatTokens, type DlDeviceCode } from "./directionally-local.js";
 import { DL_STATUS_OPEN, dlPausedLine, dlWaitlistText, type DlFreeStatus } from "./dl-status.js";
 import { DL_FREE_PLAN_LINE } from "./dl-plan.js";
 
 /** Every provider we offer, in order, with a one-line hint. */
 export const PROVIDER_CHOICES: ReadonlyArray<{ id: ProviderId; hint: string }> = [
-  { id: "directionally-local", hint: dlPickerHint() },
+  { id: "directionally-local", hint: "existing dl API key (dl_sk_) — or free GitHub sign-in" },
   { id: "openrouter", hint: "recommended — hundreds of models with one account" },
   { id: "anthropic", hint: "Claude models with an Anthropic API key" },
   { id: "openai", hint: "GPT models with an OpenAI API key" },
@@ -136,7 +136,7 @@ export type ConnectPlan =
   | { kind: "openrouter" }
   /** GitHub device login. */
   | { kind: "copilot" }
-  /** The free tier's GitHub device sign-in (no key to paste). */
+  /** A dl API key or the free tier's GitHub device sign-in. */
   | { kind: "directionally-local" }
   /** Browser sign-in with token sharing. */
   | { kind: "chatgpt" }
@@ -335,7 +335,7 @@ export const DL_FREE_PAUSED_LABEL = "Free — paused";
  * key is the one selected.
  */
 export function firstRunChoices(status: DlFreeStatus = DL_STATUS_OPEN, timeZone?: string, starter = false): Array<{ value: FirstRunChoice; label: string; description: string }> {
-  const ownKey = { value: "own-key" as const, label: "Use my own API key", description: "OpenRouter, Anthropic, OpenAI and more" };
+  const ownKey = { value: "own-key" as const, label: "Use my own API key", description: "dl (existing key), OpenRouter, Anthropic, OpenAI and more" };
   if (status.free === "paused") return [ownKey, OWN_GPUS_CHOICE, { value: "free", label: DL_FREE_PAUSED_LABEL, description: "not taking new sign-ins right now" }];
   const description = starter
     ? "Starter: DeepSeek only, 5M tokens a week"
@@ -371,11 +371,11 @@ export function rowsWithFreeStatus(rows: ProviderRow[], status: DlFreeStatus, ti
   return [...rows.filter((r) => r !== free), { ...free, name: `${free.name} — paused`, hint: "paused — not taking new sign-ins right now" }];
 }
 
-/** Said on the own-key picker, and only there: the free tier is never on that screen. */
+/** Said on the own-key picker, and only there. */
 export const OWN_KEY_BILLING_LINE = "Model calls are billed to your own account with that provider.";
 
-/** Providers left out of the own-key picker: the free tier has its own answer. */
-export const OWN_KEY_EXCLUDE: ReadonlySet<ProviderId> = new Set<ProviderId>(["directionally-local"]);
+/** All providers, including existing dl keys, can be connected from the own-key picker. */
+export const OWN_KEY_EXCLUDE: ReadonlySet<ProviderId> = new Set<ProviderId>();
 
 /**
  * A provider whose key is already in the environment, for first run to use

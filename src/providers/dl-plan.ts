@@ -85,7 +85,7 @@ export async function fetchDlPlanUsage(
     // The plan meter carries the dl key: the same gated helper as the chat path
     // refuses a public http address before the request.
     const res = await gatedFetch(
-      `${dlOrigin(o.env)}/v1/usage`,
+      `${dlOrigin(o.env, key)}/v1/usage`,
       {
         headers: { Accept: "application/json", Authorization: `Bearer ${key}`, "User-Agent": getUserAgent() },
         signal: AbortSignal.timeout(USAGE_TIMEOUT_MS),

@@ -32,6 +32,20 @@ describe("AUTOPILOT_* env names (#911)", () => {
   });
 });
 
+describe("saved dl API keys", () => {
+  it("uses api.dl.new for inference after restart, ignoring a stale device URL", () => {
+    const cfg = { provider: "directionally-local" as const, providers: { "directionally-local": {
+      apiKey: "dl_sk_dummy_saved", baseUrl: "https://free.example/v1",
+    } } };
+    const active = resolveActiveProvider(cfg, {});
+    assert.deepStrictEqual([active.baseUrl, active.apiKey], ["https://api.dl.new/v1", "dl_sk_dummy_saved"]);
+    const override = resolveActiveProvider(cfg, { AUTOPILOT_DL_FREE_URL: "https://mock.example/v1" });
+    assert.strictEqual(override.baseUrl, "https://mock.example/v1");
+    const env = resolveActiveProvider(cfg, { AUTOPILOT_DL_FREE_TOKEN: "dl_sk_dummy_env" });
+    assert.strictEqual(env.apiKey, "dl_sk_dummy_env");
+  });
+});
+
 describe("resolveProviderId", () => {
   it("keeps the pre-provider precedence for old configs: custom, then OpenRouter, then Requesty", () => {
     assert.strictEqual(resolveProviderId({ baseUrl: "https://gw/v1", openrouterApiKey: "k" }, {}), "custom");

@@ -30,6 +30,28 @@ describe("checkProviderKey", () => {
     assert.ok(!missing.ok && missing.reason === "invalid");
   });
 
+  it("still validates a signed-in device JWT against the free account endpoint", async () => {
+    const token = "eyJhbGciOiJIUzI1NiJ9.dummy.signature";
+    const savedToken = process.env.AUTOPILOT_DL_FREE_TOKEN;
+    const savedUrl = process.env.AUTOPILOT_DL_FREE_URL;
+    delete process.env.AUTOPILOT_DL_FREE_TOKEN;
+    delete process.env.AUTOPILOT_DL_FREE_URL;
+    let requests = 0;
+    try {
+      const result = await checkProviderKey("directionally-local", token, undefined, (async (url, init) => {
+        requests++;
+        assert.strictEqual(String(url), "https://free.directionallylocal.com/v1/me");
+        assert.strictEqual(new Headers(init?.headers).get("authorization"), "Bearer " + token);
+        return json(200, { login: "dummy", allowance: { tokensPerWeek: 100, usedThisWeek: 0, remaining: 100, resetsAt: "2026-12-21T00:00:00Z" } });
+      }) as typeof fetch);
+      assert.strictEqual(result.ok, true);
+      assert.strictEqual(requests, 1);
+    } finally {
+      if (savedToken === undefined) delete process.env.AUTOPILOT_DL_FREE_TOKEN; else process.env.AUTOPILOT_DL_FREE_TOKEN = savedToken;
+      if (savedUrl === undefined) delete process.env.AUTOPILOT_DL_FREE_URL; else process.env.AUTOPILOT_DL_FREE_URL = savedUrl;
+    }
+  });
+
   it("checks the OpenRouter key format before any request", async () => {
     assert.strictEqual(looksLikeProviderKey("openrouter", "sk-proj-abc12345"), false);
     assert.strictEqual(looksLikeProviderKey("openai", "sk-proj-abc12345"), true);
@@ -130,6 +152,22 @@ describe("saving keys and switching providers", () => {
     cfg = await loadConfig();
     assert.strictEqual(cfg?.provider, "openrouter");
     assert.strictEqual(cfg?.model, "moonshotai/kimi-k3");
+  });
+
+  it("replacing device credentials with a long-lived dl key clears stale refresh, expiry and URL", async () => {
+    const { patchPersistedConfig } = await import("../config.js");
+    await patchPersistedConfig({ providers: { "directionally-local": {
+      apiKey: "dummy-device-token", refreshToken: "dummy-refresh", expiresAt: 1,
+      baseUrl: "https://free.example/v1", model: "deepseek/deepseek-v4.1-flash-1017",
+    }, openai: { apiKey: "dummy-other-provider" } } });
+    await saveProviderKey("directionally-local", "dl_sk_dummy_replacement");
+    const cfg = await loadConfig();
+    assert.deepStrictEqual(cfg?.providers?.["directionally-local"], {
+      apiKey: "dl_sk_dummy_replacement", model: "deepseek/deepseek-v4.1-flash-1017",
+    });
+    assert.strictEqual(cfg?.providers?.openai?.apiKey, "dummy-other-provider");
+    const active = resolveActiveProvider({ ...cfg, provider: "directionally-local" }, {});
+    assert.deepStrictEqual([active.apiKey, active.baseUrl], ["dl_sk_dummy_replacement", "https://api.dl.new/v1"]);
   });
 
   it("stores keys where each provider reads them", async () => {

@@ -156,6 +156,11 @@ export async function keyPatch(id: ProviderId, key: string | undefined): Promise
   const next: ProviderSettings = { ...providers[id] };
   if (key) next.apiKey = key;
   else delete next.apiKey;
+  if (id === "directionally-local" && key?.startsWith("dl_sk_")) {
+    delete next.refreshToken;
+    delete next.expiresAt;
+    delete next.baseUrl;
+  }
   return { providers: { ...providers, [id]: next } };
 }
 

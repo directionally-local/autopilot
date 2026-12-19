@@ -13,7 +13,7 @@ import { resolveActiveProvider } from "./resolve.js";
 import { configPath, loadConfig } from "../config.js";
 import { DL_AUTOPILOT_KEY_EXPIRED_LINE, DL_TOKEN_FILE_WAIT_MS, dlAccessToken, DL_KEY_REFUSED_LINE, describeDlError, dlSignedInLine, dlStartLine, fetchDlMe, renderDlUsage, isDlAuthError, DlError } from "./directionally-local.js";
 import { DL_FREE_PLAN_LINE, dlPlanHeaderLine, dlPlanSignedInLine, parseDlPlanUsage, renderDlPlanUsage } from "./dl-plan.js";
-import { dlPlanCatalog } from "./dl-free-providers.js";
+import { dlPlanCatalog, fetchDlServedModels } from "./dl-free-providers.js";
 import { sendFeedback } from "../feedback.js";
 import { ACCESS_DL_KEY_LINE, runAccessRequest } from "../access-request.js";
 
@@ -102,6 +102,35 @@ describe("dl key mode: no first run", () => {
     assert.equal(cfg?.model, "claude-x");
   });
 
+  it("reads saved or explicit long-lived keys at api.dl.new without refreshing stale device credentials", async () => {
+    await writeConfig({ provider: "directionally-local", providers: { "directionally-local": {
+      apiKey: KEY, refreshToken: "dummy-stale-refresh", expiresAt: 1, baseUrl: "https://free.example/v1",
+    } } });
+    const seen: string[] = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      seen.push(url);
+      assert.strictEqual(new Headers(init?.headers).get("authorization"), "Bearer " + KEY);
+      assert.ok(!url.includes("refresh") && !url.includes("device"));
+      if (url.endsWith("/usage")) return json(STARTER_USAGE);
+      if (url.endsWith("/models")) return json({ data: [{ id: "dummy-model" }] });
+      return json({ login: "dummy", allowance: { tokensPerWeek: 100, usedThisWeek: 0, remaining: 100, resetsAt: "2026-12-21T00:00:00Z" } });
+    };
+    assert.strictEqual(await dlAccessToken({ env: {}, force: true, fetchImpl }), KEY);
+    for (const token of [undefined, KEY]) {
+      seen.length = 0;
+      const me = await fetchDlMe({ env: {}, fetchImpl, ...(token ? { token } : {}) });
+      assert.strictEqual(me.planUsage?.plan, "starter");
+      assert.deepStrictEqual(seen.sort(), [DL_API_URL + "/v1/me", DL_API_URL + "/v1/usage"]);
+    }
+    seen.length = 0;
+    assert.deepStrictEqual(await fetchDlServedModels(KEY, { env: {}, fetchImpl }), [{ id: "dummy-model" }]);
+    assert.deepStrictEqual(seen, [DL_API_URL + "/v1/models"]);
+    seen.length = 0;
+    await fetchDlMe({ env: { AUTOPILOT_DL_FREE_URL: "https://mock.example/v1" }, fetchImpl });
+    assert.deepStrictEqual(seen.sort(), ["https://mock.example/v1/me", "https://mock.example/v1/usage"]);
+  });
+
   it("standalone (not started by dl) still asks: nothing usable is still nothing", async () => {
     await writeConfig({ provider: "anthropic" });
     process.env.AUTOPILOT_DL_FREE_TOKEN = KEY;
@@ -154,6 +183,28 @@ describe("dl key mode: the plan", () => {
     assert.match(dlSignedInLine(me), /^✓ Signed in with your dl key · Starter: /);
     assert.match(dlStartLine(me, "deepseek/deepseek-v4.1-flash-1017")!, /^Starter · DeepSeek V4\.1 Flash ~54M left/);
     assert.match(renderDlUsage(me), /^dl · Starter plan/);
+  });
+
+  it("fetchDlMe preserves a 403 not_invited from api.dl.new for an explicit dl key", async () => {
+    const urls: string[] = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      urls.push(url);
+      assert.strictEqual(new Headers(init?.headers).get("authorization"), "Bearer " + KEY);
+      if (url === DL_API_URL + "/v1/usage") return json(STARTER_USAGE);
+      assert.strictEqual(url, DL_API_URL + "/v1/me");
+      return json({ error: { code: "not_invited", message: "Service admission denied" } }, 403);
+    };
+    await assert.rejects(fetchDlMe({ token: KEY, env: {}, fetchImpl }), (error: unknown) => {
+      assert.ok(error instanceof DlError);
+      assert.strictEqual(error.status, 403);
+      assert.strictEqual(error.code, "not_invited");
+      assert.strictEqual(error.denial, "not_invited");
+      assert.strictEqual(error.message, "This GitHub account isn't on the free tier. Your own key works now: /provider");
+      assert.doesNotMatch(error.message, /needs an invite code/);
+      return true;
+    });
+    assert.deepStrictEqual(urls.sort(), [DL_API_URL + "/v1/me", DL_API_URL + "/v1/usage"]);
   });
 
   it("a refused dl key asks for dl login, not a GitHub sign-in", () => {

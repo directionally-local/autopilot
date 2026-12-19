@@ -64,8 +64,6 @@ import {
   firstRunChoices,
   firstRunSubtitle,
   freeChoosable,
-  rowsWithFreeStatus,
-  statusMessage,
   leavingFreeTierLine,
   OWN_KEY_BILLING_LINE,
   OWN_KEY_EXCLUDE,
@@ -2214,7 +2212,7 @@ export class View implements AppBridge {
     };
     const signedIn = resolveProviderKey(id, cfg);
     // dl's key (dl_sk_): dl already signed in at dl.new, so there is nothing to ask.
-    if (signedIn && isDlApiKey(signedIn)) return verified(signedIn, "env");
+    if (signedIn && isDlApiKey(signedIn)) return verified(signedIn, process.env.AUTOPILOT_DL_FREE_TOKEN?.trim() ? "env" : "config");
     if (signedIn) {
       const r = await this.select(`Connect ${getPreset(id).name}`, [
         { value: "use", label: "Use your existing GitHub sign-in" },
@@ -2561,12 +2559,9 @@ export class View implements AppBridge {
     for (;;) {
       if (!id) {
         const offered = providerRows(cfg, { markActive: !firstRun, upgrading: o.upgrading }).filter((row) => !o.exclude?.has(row.id));
-        const status = offered.some((r) => r.id === "directionally-local") ? await this.freeTierStatus(cfg) : DL_STATUS_OPEN;
-        const rows = rowsWithFreeStatus(offered, status);
-        const notice = statusMessage(status);
-        // Paused (and not signed in), the free row can't be chosen: never the default, and choosing it says why.
-        const freePaused = !freeChoosable(status) && !offered.find((r) => r.id === "directionally-local")?.credentials;
-        const current = rows.find((r) => r.active && !(freePaused && r.id === "directionally-local"))?.id;
+        // Free admission status belongs to device sign-in, not existing API keys.
+        const rows = offered;
+        const current = rows.find((r) => r.active)?.id;
         const r = await this.select(
           o.title ?? (firstRun ? "Choose where your models run" : "Switch provider"),
           rows.map((row) => ({
@@ -2578,17 +2573,11 @@ export class View implements AppBridge {
           })),
           current,
           o.subtitle ??
-            `${notice ? `${notice} · ` : ""}${
-              firstRun
-                ? `${OWN_KEY_BILLING_LINE} · type to search · Enter to connect · Esc to quit`
-                : "Conversation history is kept · type to search · Enter to connect"
-            }`,
+            (firstRun
+              ? `${OWN_KEY_BILLING_LINE} · type to search · Enter to connect · Esc to quit`
+              : "Conversation history is kept · type to search · Enter to connect"),
         );
         if (r === null) return null;
-        if (freePaused && r === "directionally-local") {
-          say(dlPausedLine(status));
-          continue;
-        }
         id = r as ProviderId;
       }
       // Leaving the free tier for a provider that bills your own key: say so first.
@@ -2674,6 +2663,10 @@ export class View implements AppBridge {
         if (f.cancelled) return "back";
         const key = f.values?.key?.trim();
         if (!key && id !== "custom") continue;
+        if (id === "directionally-local" && (!key?.startsWith("dl_sk_") || key.length <= 6 || /\s/.test(key))) {
+          say("Paste a long-lived dl_sk_ API key from https://dl.new/keys, not a temporary launch key or device token.", "error");
+          continue;
+        }
         const c = await verify(key || undefined, "key", baseUrl);
         if (c) return c;
       }
@@ -2727,9 +2720,44 @@ export class View implements AppBridge {
         return (await verify(key, "signin")) ?? "back";
       }
       case "directionally-local": {
-        // Straight into the device sign-in: there is no key to paste.
-        const r = await this.freeTierSignIn(cfg, say);
-        return r.kind === "connected" ? r.connection : "back";
+        const existing = resolveProviderKey(id, cfg);
+        const fromEnv = !!process.env.AUTOPILOT_DL_FREE_TOKEN?.trim();
+        if (opts.envKeyDirect && existing) {
+          const c = await verify(existing, fromEnv ? "env" : "config");
+          if (c) return c;
+        }
+        for (;;) {
+          const r = await this.select("Connect dl", [
+            ...(existing ? [{ value: "saved", label: fromEnv ? "Use credentials from your environment" : "Use saved credentials", description: "retry your existing dl key or GitHub sign-in" }] : []),
+            { value: "key", label: "Paste an existing dl API key", description: "long-lived dl_sk_ key · https://dl.new/keys" },
+            { value: "signin", label: "Free — sign in with GitHub", description: "device sign-in for free tokens" },
+          ], undefined, "Esc to go back");
+          if (r === null) return "back";
+          if (r === "saved") {
+            const c = await verify(existing, fromEnv ? "env" : "config");
+            if (c) return c;
+          } else if (r === "key") {
+            if (fromEnv) {
+              say("AUTOPILOT_DL_FREE_TOKEN takes precedence. Unset it before connecting a different dl key.", "error");
+              continue;
+            }
+            const c = await askKey();
+            if (c && c !== "back") return c;
+          } else {
+            if (fromEnv) {
+              say("AUTOPILOT_DL_FREE_TOKEN takes precedence. Unset it before signing in with GitHub.", "error");
+              continue;
+            }
+            const status = await this.freeTierStatus(null);
+            if (!freeChoosable(status)) {
+              say(dlPausedLine(status));
+              continue;
+            }
+            // Explicit sign-in: never automatically reuse a possibly revoked saved key.
+            const signed = await this.freeTierSignIn(null, say);
+            if (signed.kind === "connected") return signed.connection;
+          }
+        }
       }
       case "copilot":
       case "chatgpt": {
