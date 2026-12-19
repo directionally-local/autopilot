@@ -8,6 +8,14 @@ import { join } from "node:path";
 import { bashTool, buildCoauthorTrailer, getShellCommand, guardGitCommit, guardGitPush, guardSweep, injectCoauthor, isFileReadCommand, parsePushTarget } from "./bash.js";
 import type { ToolContext } from "./registry.js";
 
+/** Add a linked worktree on a new branch; returns its directory and a parent dir to clean up. */
+function addWorktree(repo: string, branch: string): { dir: string; cleanup: string } {
+  const parent = mkdtempSync(join(tmpdir(), "bash-guard-wt-"));
+  const dir = join(parent, "tree");
+  execSync(`git worktree add -q -b ${JSON.stringify(branch)} ${JSON.stringify(dir)}`, { cwd: repo });
+  return { dir, cleanup: parent };
+}
+
 describe("isFileReadCommand", () => {
   it("matches plain file readers", () => {
     for (const cmd of [
@@ -160,8 +168,10 @@ describe("parsePushTarget", () => {
 
 describe("guardGitPush", () => {
   let repo: string;
+  let cleanup: string[];
 
   beforeEach(() => {
+    cleanup = [];
     repo = mkdtempSync(join(tmpdir(), "bash-guard-"));
     execSync("git init -b main", { cwd: repo });
     execSync("git config user.email test@example.com", { cwd: repo });
@@ -176,8 +186,15 @@ describe("guardGitPush", () => {
   });
 
   afterEach(() => {
+    for (const dir of cleanup) rmSync(dir, { recursive: true, force: true });
     rmSync(repo, { recursive: true, force: true });
   });
+
+  function worktree(branch: string): string {
+    const wt = addWorktree(repo, branch);
+    cleanup.push(wt.cleanup);
+    return wt.dir;
+  }
 
   it("allows push when allowDirectPush is true", async () => {
     const ctx = { cwd: repo, allowDirectPush: true } as ToolContext;
@@ -206,12 +223,43 @@ describe("guardGitPush", () => {
     assert.ok(result);
     assert.ok(result!.content.includes("Blocked"));
   });
+
+  it("checks the worktree the push runs in, not the session checkout", async () => {
+    const wt = worktree("feat-push");
+    const ctx = { cwd: repo, allowDirectPush: false } as ToolContext;
+    assert.strictEqual(await guardGitPush(`cd ${JSON.stringify(wt)} && git push`, ctx), undefined);
+    assert.strictEqual(await guardGitPush(`git -C ${JSON.stringify(wt)} push`, ctx), undefined);
+    assert.ok(await guardGitPush(`cd ${JSON.stringify(repo)} && git push`, ctx));
+  });
+
+  it("allows pushing after creating a branch in the same command", async () => {
+    const ctx = { cwd: repo, allowDirectPush: false } as ToolContext;
+    assert.strictEqual(await guardGitPush("git switch -c feat-push && git push", ctx), undefined);
+  });
+
+  it("ignores git push text inside quoted arguments", async () => {
+    const ctx = { cwd: repo, allowDirectPush: false } as ToolContext;
+    assert.strictEqual(await guardGitPush("ssh dl-test 'autopilot -p \"Do NOT git commit/push\"'", ctx), undefined);
+    assert.strictEqual(await guardGitPush("echo 'git push origin main'", ctx), undefined);
+  });
+
+  it("returns an actionable message for a bare push in an ssh context", async () => {
+    const ctx = { cwd: repo, allowDirectPush: false } as ToolContext;
+    const result = await guardGitPush("ssh dl-test 'cd /root/work/wt/feat && git push'", ctx);
+    assert.ok(result);
+    assert.match(result!.content, /cannot verify the branch/);
+    assert.doesNotMatch(result!.content, /default branch \(main\)/);
+    assert.match(result!.content, /git push origin <branch>/);
+    assert.strictEqual(await guardGitPush("ssh dl-test 'cd /root/work/wt/feat && git push origin feat'", ctx), undefined);
+  });
 });
 
 describe("guardGitCommit", () => {
   let repo: string;
+  let cleanup: string[];
 
   beforeEach(() => {
+    cleanup = [];
     repo = mkdtempSync(join(tmpdir(), "bash-commit-guard-"));
     execSync("git init -b main", { cwd: repo });
     execSync("git config user.email test@example.com", { cwd: repo });
@@ -226,8 +274,15 @@ describe("guardGitCommit", () => {
   });
 
   afterEach(() => {
+    for (const dir of cleanup) rmSync(dir, { recursive: true, force: true });
     rmSync(repo, { recursive: true, force: true });
   });
+
+  function worktree(branch: string): string {
+    const wt = addWorktree(repo, branch);
+    cleanup.push(wt.cleanup);
+    return wt.dir;
+  }
 
   it("blocks a commit on the default branch", async () => {
     const ctx = { cwd: repo } as ToolContext;
@@ -281,6 +336,72 @@ describe("guardGitCommit", () => {
   it("ignores commands that do not touch git history", async () => {
     const ctx = { cwd: repo } as ToolContext;
     assert.strictEqual(await guardGitCommit("npm test", ctx), undefined);
+  });
+
+  it("resolves a commit run via cd into a feature worktree", async () => {
+    const wt = worktree("feat-cd");
+    const ctx = { cwd: repo } as ToolContext;
+    assert.strictEqual(await guardGitCommit(`cd ${JSON.stringify(wt)} && git commit -m 'change'`, ctx), undefined);
+    assert.strictEqual(await guardGitCommit(`cd ${JSON.stringify(wt)} && git add -A && git commit -m 'change'`, ctx), undefined);
+    assert.strictEqual(await guardGitCommit(`(cd ${JSON.stringify(wt)} && git commit -m 'change')`, ctx), undefined);
+  });
+
+  it("blocks a commit run via cd into the main checkout", async () => {
+    const wt = worktree("feat-cd-block");
+    const ctx = { cwd: wt } as ToolContext;
+    const result = await guardGitCommit(`cd ${JSON.stringify(repo)} && git commit -m 'change'`, ctx);
+    assert.ok(result);
+    assert.match(result!.content, /default branch \(main\)/);
+  });
+
+  it("resolves a commit run via git -C in either direction", async () => {
+    const wt = worktree("feat-dash-c");
+    assert.strictEqual(await guardGitCommit(`git -C ${JSON.stringify(wt)} commit -m 'change'`, { cwd: repo } as ToolContext), undefined);
+    const result = await guardGitCommit(`git -C ${JSON.stringify(repo)} commit -m 'change'`, { cwd: wt } as ToolContext);
+    assert.ok(result);
+    assert.match(result!.content, /default branch \(main\)/);
+  });
+
+  it("resolves paths through quotes, chained cd and bash -c", async () => {
+    const wt = worktree("feat-nested");
+    const ctx = { cwd: repo } as ToolContext;
+    assert.strictEqual(
+      await guardGitCommit(`bash -lc ${JSON.stringify(`cd ${JSON.stringify(wt)} && git commit -m 'change'`)}`, ctx),
+      undefined,
+    );
+    assert.ok(await guardGitCommit(`bash -lc ${JSON.stringify(`cd ${JSON.stringify(repo)} && git commit -m 'change'`)}`, ctx));
+    assert.strictEqual(await guardGitCommit(`cd ${JSON.stringify(wt)} && git -C . commit -m 'change'`, ctx), undefined);
+  });
+
+  it("does not treat git commit text in quoted arguments as a commit", async () => {
+    const ctx = { cwd: repo } as ToolContext;
+    assert.strictEqual(await guardGitCommit('ssh dl-test \'autopilot -p "Do NOT git commit/push"\'', ctx), undefined);
+    assert.strictEqual(await guardGitCommit('echo "git commit -m change"', ctx), undefined);
+    assert.strictEqual(await guardGitCommit("cat <<'EOF'\ngit commit -m change\nEOF", ctx), undefined);
+    // A real commit whose message quotes the guard still blocks on main.
+    assert.ok(await guardGitCommit('git commit -m "do not git commit on main"', ctx));
+  });
+
+  it("returns an actionable message for a commit inside an ssh command", async () => {
+    const ctx = { cwd: repo } as ToolContext;
+    const result = await guardGitCommit("ssh dl-test 'cd /root/work/wt/mateo-eng-827 && git commit -m change'", ctx);
+    assert.ok(result);
+    assert.match(result!.content, /cannot verify the branch/);
+    assert.match(result!.content, /git switch -c/);
+    assert.doesNotMatch(result!.content, /default branch \(main\)/);
+    // The same remote script is allowed once it creates a branch first.
+    assert.strictEqual(
+      await guardGitCommit("ssh dl-test 'cd /root/work/wt/x && git switch -c feat && git add -A && git commit -m change'", ctx),
+      undefined,
+    );
+  });
+
+  it("returns an actionable message for a dynamic target directory", async () => {
+    const ctx = { cwd: repo } as ToolContext;
+    const result = await guardGitCommit('cd "$WORKTREE" && git commit -m change', ctx);
+    assert.ok(result);
+    assert.match(result!.content, /cannot verify the branch/);
+    assert.doesNotMatch(result!.content, /default branch \(main\)/);
   });
 });
 
