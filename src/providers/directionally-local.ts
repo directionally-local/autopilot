@@ -1099,6 +1099,12 @@ async function readPersisted(): Promise<Partial<AutopilotConfig> | null> {
   }
 }
 
+/** Classify the effective credential without refreshing device tokens or making requests. */
+export async function dlEffectiveKeyMode(env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
+  const token = env[DL_TOKEN_ENV]?.trim() || (await readPersisted())?.providers?.[DL_PROVIDER_ID]?.apiKey;
+  return dlKeyMode(env, token);
+}
+
 /** Save tokens under providers.directionally-local (config.json is written 0600), keeping other fields. */
 export async function saveDlSettings(settings: ProviderSettings): Promise<void> {
   const cfg = await readPersisted();

@@ -1,6 +1,6 @@
-import { describe, it, beforeEach } from "node:test";
+import { describe, it, beforeEach, type TestContext } from "node:test";
 import assert from "node:assert";
-import { mkdtemp, readFile, writeFile, mkdir } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { configPath } from "../config.js";
@@ -34,6 +34,7 @@ import {
   inviteTipAfterWin,
   isTestCommand,
   noteToolForWin,
+  purchase,
   runDlScreen,
   subscriptionChoice,
   withWinTracking,
@@ -838,7 +839,143 @@ describe("free tier slash commands", () => {
   });
 });
 
-/** `autopilot invite` / `upgrade` with fakes. */
+describe("upgrade effective credentials", () => {
+  const modern = ["dl", "sk", "synthetic-upgrade-fixture"].join("_");
+  const device = "synthetic-device-token";
+
+  async function isolate(t: TestContext) {
+    const previousConfigHome = process.env.XDG_CONFIG_HOME;
+    const previousToken = process.env.AUTOPILOT_DL_FREE_TOKEN;
+    const home = await mkdtemp(join(tmpdir(), "dl-upgrade-key-"));
+    process.env.XDG_CONFIG_HOME = home;
+    delete process.env.AUTOPILOT_DL_FREE_TOKEN;
+    const network = t.mock.method(globalThis, "fetch", async () => {
+      throw new Error("Unexpected network request");
+    });
+    t.after(async () => {
+      if (previousConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = previousConfigHome;
+      if (previousToken === undefined) delete process.env.AUTOPILOT_DL_FREE_TOKEN;
+      else process.env.AUTOPILOT_DL_FREE_TOKEN = previousToken;
+      await rm(home, { recursive: true, force: true });
+      assert.strictEqual(network.mock.callCount(), 0, "classification must not refresh or make requests");
+    });
+  }
+
+  async function credentials(saved?: string, env?: string) {
+    if (env !== undefined) process.env.AUTOPILOT_DL_FREE_TOKEN = env;
+    await mkdir(dirname(configPath()), { recursive: true });
+    // Stale device metadata must never cause a refresh during classification.
+    await writeFile(configPath(), JSON.stringify({
+      providers: { "directionally-local": {
+        apiKey: saved, refreshToken: ["synthetic", "refresh", "fixture"].join("-"), expiresAt: 1,
+      } },
+    }));
+  }
+
+  const unexpected = (): never => assert.fail("Unexpected legacy billing, account read, prompt or wait");
+  for (const source of [
+    { name: "saved modern key", saved: modern },
+    { name: "environment modern key", env: "  " + modern + "  " },
+    { name: "environment modern key overrides saved device token", saved: device, env: modern },
+    { name: "blank environment falls back to saved modern key", saved: modern, env: "  " },
+  ]) {
+    for (const opened of [true, false]) {
+      it(source.name + (opened ? " with browser" : " without browser"), async (t) => {
+        await isolate(t);
+        await credentials(source.saved, source.env);
+        const urls: string[] = [];
+        const text = opened
+          ? "Opened https://dl.new/plans: pick or change your plan there."
+          : "Pick or change your plan at https://dl.new/plans.";
+        const base = {
+          providerId: "directionally-local",
+          providerName: "Directionally Local",
+          fetchMe: unexpected,
+          portal: unexpected,
+          openBrowser: (url: string) => (urls.push(url), opened),
+        };
+        assert.deepStrictEqual(await dlUpgradeStep(base), { kind: "text", text, success: true });
+        assert.deepStrictEqual(urls.splice(0), ["https://dl.new/plans"]);
+
+        for (const product of ["pro", "topup"] as const) {
+          const w = world({ select: [product] });
+          Object.assign(w.deps, {
+            fetchMe: unexpected, checkout: unexpected, wait: unexpected, sleep: unexpected,
+            openBrowser: base.openBrowser,
+          });
+          assert.strictEqual(await purchase(product, w.deps, { continuing: false }), false);
+          assert.deepStrictEqual(w.said.splice(0), [text]);
+          assert.deepStrictEqual(urls.splice(0), ["https://dl.new/plans"]);
+          assert.strictEqual(await runDlScreen({ kind: "quota", offers: OFFERS }, w.deps), "handled");
+          assert.deepStrictEqual(w.said, [text]);
+          assert.deepStrictEqual(urls.splice(0), ["https://dl.new/plans"]);
+        }
+
+        for (const product of [undefined, "pro", "topup", "starter"]) {
+          const printed: string[] = [];
+          assert.strictEqual(await runUpgradeCommand(product, {
+            ...cliDeps(printed), ...base, checkout: unexpected, sleep: unexpected, ask: unexpected,
+          }), 0);
+          assert.deepStrictEqual(printed, [text]);
+          assert.deepStrictEqual(urls.splice(0), ["https://dl.new/plans"]);
+        }
+      });
+    }
+  }
+
+  for (const source of [
+    { name: "saved device token", saved: device },
+    { name: "environment device token overrides saved modern key", saved: modern, env: "  " + device + "  " },
+  ]) {
+    it(source.name + " preserves legacy checkout and Pro portal", async (t) => {
+      await isolate(t);
+      await credentials(source.saved, source.env);
+      let reads = 0;
+      const step = await dlUpgradeStep({
+        providerId: "directionally-local",
+        providerName: "Directionally Local",
+        fetchMe: async () => (reads++, me()),
+        portal: unexpected,
+        openBrowser: unexpected,
+      });
+      assert.strictEqual(step.kind, "screen");
+      assert.strictEqual(reads, 1);
+      const w = world({ meSeq: [me(), me({ plan: "pro" })] });
+      assert.strictEqual(await purchase("pro", w.deps, { continuing: false }), true);
+      assert.deepStrictEqual(w.checkouts, ["pro"]);
+      assert.deepStrictEqual(w.opened, ["https://pay.example/pro"]);
+      assert.strictEqual(w.polls(), 2);
+      assert.strictEqual(w.waits.length, 2);
+
+      const urls: string[] = [];
+      let portals = 0;
+      const printed: string[] = [];
+      assert.strictEqual(await runUpgradeCommand(undefined, {
+        ...cliDeps(printed),
+        fetchMe: async () => me({ plan: "pro" }),
+        portal: async () => (portals++, "https://billing.example/portal"),
+        openBrowser: (url) => (urls.push(url), true),
+      }), 0);
+      assert.strictEqual(portals, 1);
+      assert.deepStrictEqual(urls, ["https://billing.example/portal"]);
+      assert.deepStrictEqual(printed, ["Manage or cancel your plan: opened https://billing.example/portal in your browser."]);
+    });
+  }
+
+  it("leaves other providers alone even with a saved modern key", async (t) => {
+    await isolate(t);
+    await credentials(modern);
+    const printed: string[] = [];
+    assert.strictEqual(await runUpgradeCommand(undefined, {
+      ...cliDeps(printed), providerId: "openrouter", providerName: "OpenRouter",
+      fetchMe: unexpected, portal: unexpected, checkout: unexpected, openBrowser: unexpected,
+    }), 1);
+    assert.match(printed[0]!, /is for Directionally Local; you're on OpenRouter, billed by that provider/);
+  });
+});
+
+/** CLI commands with fakes. */
 function cliDeps(printed: string[]): DlCommandDeps {
   let clock = NOW;
   return {

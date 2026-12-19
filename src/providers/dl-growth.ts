@@ -21,6 +21,7 @@ import {
   DL_INVITE_BONUS_TOKENS,
   DL_SWITCH_HINT,
   dlCheckout,
+  dlEffectiveKeyMode,
   dlProPrice,
   dlProPromptLine,
   dlLimitName,
@@ -48,7 +49,6 @@ import {
   type DlUsdTopupOffer,
   type DlWhere,
 } from "./directionally-local.js";
-import { dlKeyMode } from "./dl-endpoint.js";
 import { DL_PLANS_URL } from "./dl-plan.js";
 
 export const DL_UPGRADE_CONNECT_LINE = "After you subscribe, run `dl` to link your dl.new key to this computer.";
@@ -373,6 +373,10 @@ export interface PurchaseDeps {
   timeoutMs?: number;
 }
 
+function dlPlansLine(opened: boolean): string {
+  return opened ? `Opened ${DL_PLANS_URL}: pick or change your plan there.` : `Pick or change your plan at ${DL_PLANS_URL}.`;
+}
+
 /**
  * Buy Pro or a top-up: start the checkout, open the payment page (or print
  * it), and wait for /v1/me to show it. True once it does (the line saying so
@@ -380,9 +384,9 @@ export interface PurchaseDeps {
  */
 export async function purchase(product: DlProduct, deps: PurchaseDeps, o: { continuing: boolean; quantity?: number }): Promise<boolean> {
   // A dl key: plans are bought and changed at dl.new, not through the free tier's checkout.
-  if (dlKeyMode()) {
+  if (await dlEffectiveKeyMode()) {
     const opened = deps.openBrowser(DL_PLANS_URL);
-    deps.say(opened ? `Opened ${DL_PLANS_URL}: pick or change your plan there.` : `Pick or change your plan at ${DL_PLANS_URL}.`);
+    deps.say(dlPlansLine(opened));
     return false;
   }
   const before = await deps.fetchMe().catch(() => null);
@@ -726,13 +730,16 @@ export async function dlUpgradeStep(o: {
   portal: () => Promise<string>;
   openBrowser: (url: string) => boolean;
   where?: DlWhere;
-}): Promise<{ kind: "text"; text: string } | { kind: "screen"; screen: Extract<DlScreen, { kind: "upgrade" }>; me: DlMe }> {
+}): Promise<{ kind: "text"; text: string; success?: boolean } | { kind: "screen"; screen: Extract<DlScreen, { kind: "upgrade" }>; me: DlMe }> {
   const cli = o.where === "cli";
   if (o.providerId !== "directionally-local") {
     return {
       kind: "text",
       text: `${cli ? `\`${DL_UPGRADE_COMMAND}\`` : "/upgrade"} is for Directionally Local; you're on ${o.providerName}, billed by that provider. ${cli ? "`autopilot auth directionally-local`" : DL_SWITCH_HINT} switches to it.`,
     };
+  }
+  if (await dlEffectiveKeyMode()) {
+    return { kind: "text", text: dlPlansLine(o.openBrowser(DL_PLANS_URL)), success: true };
   }
   let me: DlMe;
   try {
