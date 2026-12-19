@@ -676,7 +676,7 @@ export function dlDenialLine(denial: DlDenial, extra: DlErrorExtra = {}): string
     }
     case "not_invited":
       if (where === "session") return `This GitHub account isn't on the free tier. ${ownKeyNow(where)}`;
-      return `This GitHub account needs an invite code for the free tier. Have one? ${again} ${ownKey}`;
+      return `This GitHub account was not admitted to the free tier. ${where === "cli" ? "Retry Free with autopilot auth directionally-local" : "Choose Free again to retry"}, or choose dl under Use my own API key to connect an existing dl key${where === "cli" ? " (autopilot connect)" : ""}.`;
     case "cohort_full":
       if (where === "session") return `The free tier is full right now. ${ownKeyNow(where)}`;
       return `The free tier is full right now. Use your own API key meanwhile.${where === "cli" ? " `autopilot connect` sets one up." : ""}`;
@@ -1099,6 +1099,12 @@ async function readPersisted(): Promise<Partial<AutopilotConfig> | null> {
   }
 }
 
+/** Classify the effective credential without refreshing device tokens or making requests. */
+export async function dlEffectiveKeyMode(env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
+  const token = env[DL_TOKEN_ENV]?.trim() || (await readPersisted())?.providers?.[DL_PROVIDER_ID]?.apiKey;
+  return dlKeyMode(env, token);
+}
+
 /** Save tokens under providers.directionally-local (config.json is written 0600), keeping other fields. */
 export async function saveDlSettings(settings: ProviderSettings): Promise<void> {
   const cfg = await readPersisted();
@@ -1209,6 +1215,8 @@ export async function dlAccessToken(
   const now = opts.now ?? Date.now();
   const s = (await readPersisted())?.providers?.[DL_PROVIDER_ID];
   if (!s?.apiKey) return undefined;
+  // A long-lived key must never refresh stale device credentials.
+  if (s.apiKey.startsWith("dl_sk_")) return s.apiKey;
   const fresh = !s.expiresAt || s.expiresAt - now > 60_000;
   if (!opts.force && fresh) return s.apiKey;
   if (!s.refreshToken) {
@@ -1469,7 +1477,7 @@ export async function fetchDlMe(
 ): Promise<DlMe> {
   const call = (token: string) =>
     gatedFetch(
-      `${dlOrigin(opts.env)}/v1/me`,
+      `${dlOrigin(opts.env, token)}/v1/me`,
       {
         headers: { Accept: "application/json", Authorization: `Bearer ${token}`, "User-Agent": getUserAgent() },
         signal: AbortSignal.timeout(10_000),

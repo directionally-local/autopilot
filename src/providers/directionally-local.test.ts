@@ -192,12 +192,12 @@ describe("Directionally Local free tier", () => {
   describe("preset", () => {
     it("is OpenAI-compatible at AUTOPILOT_DL_FREE_URL + /v1 with the free models and no pasted key", () => {
       const p = getPreset("directionally-local");
-      assert.strictEqual(p.name, "Directionally Local, free");
+      assert.strictEqual(p.name, "dl");
       assert.strictEqual(p.protocol ?? "openai-chat", "openai-chat");
       assert.strictEqual(p.defaultModel, "deepseek/deepseek-v4.1-flash-1017");
       assert.strictEqual(p.plumbingModel, "deepseek/deepseek-v4.1-flash-1017");
       assert.strictEqual(p.catalog, "directionally-local");
-      assert.strictEqual(p.keysUrl, undefined);
+      assert.strictEqual(p.keysUrl, "https://dl.new/keys");
       assert.strictEqual(dlApiBase({ AUTOPILOT_DL_FREE_URL: "http://x:9/" }), "http://x:9/v1");
       assert.strictEqual(dlApiBase({}), "https://free.directionallylocal.com/v1");
       const active = resolveActiveProvider({ provider: "directionally-local", providers: { "directionally-local": { apiKey: "at" } } }, { AUTOPILOT_DL_FREE_URL: "http://stub:1" });
@@ -338,17 +338,17 @@ describe("Directionally Local free tier", () => {
       ["access_denied", "account_too_new", /^New GitHub accounts \(under 30 days\) need an invite code for the free tier\. Have one\? Choose Free again and enter it in the browser\. Or use your own API key\.$/],
       ["access_denied", "device_taken", /^This device already has a free allowance under another GitHub account; sign in with that account instead\.$/],
       ["access_denied", "something_new", /^The sign-in was declined in the browser/],
-      ["not_invited", undefined, /^This GitHub account needs an invite code for the free tier\. Have one\? Choose Free again and enter it in the browser\. Or use your own API key\.$/],
+      ["not_invited", undefined, /^This GitHub account was not admitted to the free tier.*Choose Free again to retry.*existing dl key/],
       // The codes the service is adding; the same sentences.
       ["account_too_new", undefined, /^New GitHub accounts \(under 30 days\) need an invite code/],
-      ["invalid_invite", undefined, /^This GitHub account needs an invite code for the free tier\. Have one\?/],
-      ["access_denied", "invalid_invite", /^This GitHub account needs an invite code for the free tier\. Have one\?/],
+      ["invalid_invite", undefined, /^This GitHub account was not admitted to the free tier.*existing dl key/],
+      ["access_denied", "invalid_invite", /^This GitHub account was not admitted to the free tier.*existing dl key/],
       ["cohort_full", undefined, /^The free tier is full right now\. Use your own API key meanwhile\.$/],
       ["not_invited", "cohort_full", /^The free tier is full right now\. Use your own API key meanwhile\.$/],
       ["paused", undefined, /^Free tokens are paused for everyone\. Your own key still works\.$/],
       ["service_paused", "total_budget", /^Free tokens are paused for everyone\. Your own key still works\.$/],
       // The service's final sign-in codes (400, reason = code).
-      ["invite_required", "invite_required", /^This GitHub account needs an invite code for the free tier\. Have one\? Choose Free again/],
+      ["invite_required", "invite_required", /^This GitHub account was not admitted to the free tier.*Choose Free again/],
       ["cohort_full", "cohort_full", /^The free tier is full right now\. Use your own API key meanwhile\.$/],
       ["too_many_signups", "too_many_signups", /^Too many new free-tier accounts from this network today\. Try again tomorrow, or use your own API key\.$/],
       ["service_paused", "paused", /^Free tokens are paused for everyone\. Your own key still works\.$/],
@@ -677,7 +677,7 @@ describe("Directionally Local free tier", () => {
       );
       assert.strictEqual(
         dlDenialLine("not_invited", { where: "signin" }),
-        "This GitHub account needs an invite code for the free tier. Have one? Choose Free again and enter it in the browser. Or use your own API key.",
+        "This GitHub account was not admitted to the free tier. Choose Free again to retry, or choose dl under Use my own API key to connect an existing dl key.",
       );
       assert.strictEqual(dlDenialLine("cohort_full", { where: "signin" }), "The free tier is full right now. Use your own API key meanwhile.");
       assert.doesNotMatch(dlDenialLine("cohort_full", { where: "signin" }), /invite/);
@@ -685,7 +685,7 @@ describe("Directionally Local free tier", () => {
         dlDenialLine("paused", { where: "signin", resetsAt: "2026-11-09T00:00:00.000Z", ...tokyo }),
         "Free tokens are paused for everyone until Mon 09:00. Your own key still works.",
       );
-      assert.match(dlDenialLine("not_invited", { where: "cli" }), /Run `autopilot auth directionally-local` again and enter it in the browser\. Or use your own API key: `autopilot connect`\.$/);
+      assert.match(dlDenialLine("not_invited", { where: "cli" }), /Retry Free with autopilot auth directionally-local.*existing dl key.*autopilot connect/);
     });
 
     it("takes the minimum account age from the service, 30 days when it doesn't say", () => {

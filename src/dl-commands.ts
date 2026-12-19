@@ -52,7 +52,7 @@ export async function runInviteCommand(deps: DlCommandDeps): Promise<number> {
 /**
  * `autopilot upgrade [pro|topup]`: on Pro, the billing portal; otherwise buy
  * the named product, or ask which (numbered) when there is a terminal.
- * 0 once bought (or the portal opened), 1 when not.
+ * 0 once bought (or directed to plans / the portal), 1 when not.
  */
 export async function runUpgradeCommand(product: string | undefined, deps: DlCommandDeps): Promise<number> {
   const step = await dlUpgradeStep({
@@ -65,7 +65,7 @@ export async function runUpgradeCommand(product: string | undefined, deps: DlCom
   });
   if (step.kind === "text") {
     deps.print(step.text);
-    return step.text.startsWith("Manage or cancel your plan") ? 0 : 1;
+    return (step.success ?? step.text.startsWith("Manage or cancel your plan")) ? 0 : 1;
   }
   const choices = dlScreenChoices("upgrade", step.screen);
   let chosen: DlProduct | "starter" | "plus" | "max" | "plans" | undefined;

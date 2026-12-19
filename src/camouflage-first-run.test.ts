@@ -6,7 +6,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { attachLifecycle } from "./camouflage-lifecycle.test-support.js";
 import type { AppActions } from "./ui/app-bridge.js";
-import { configPath } from "./config.js";
+import { configPath, loadConfig, patchPersistedConfig, readPersistedConfig } from "./config.js";
+import { logoutPatch } from "./ui/slash-commands.js";
+import { resolveActiveProvider } from "./providers/resolve.js";
+import { llmAuthFromConfig } from "./agent/llm-auth.js";
 import { DL_WAITING_LINE, dlWaitingText, envKeyLine, envKeyProvider, FIRST_RUN_QUESTION, firstRunChoices, OWN_KEY_BILLING_LINE, type KeySource } from "./providers/connect.js";
 import { HIDDEN_WITHOUT_GATEWAY } from "./providers/connect-state.js";
 import { DL_DISCLOSURE, DL_FREE_MODEL, DL_OTHER_AGENTS_LINE, dlDenialLine, DlError, type DlDenial, type DlMe } from "./providers/directionally-local.js";
@@ -17,7 +20,7 @@ type Sent = { type: string; payload: Record<string, unknown> };
 type Option = { value: string; label: string; description?: string };
 
 /** A View on a fake renderer: records what it sends and answers select prompts from a queue. */
-async function fakeView(select: (string | null)[]) {
+async function fakeView(select: (string | null)[], keys: (string | null)[] = []) {
   process.env.AUTOPILOT_JOBS_DB = join(await mkdtemp(join(tmpdir(), "cam-first-run-")), "jobs.db");
   const { View } = await import("./camouflage-view.js");
   const sent: Sent[] = [];
@@ -34,7 +37,11 @@ async function fakeView(select: (string | null)[]) {
       return value === null || value === undefined ? { id: "", cancelled: true } : { id: "", value, cancelled: false };
     },
     confirm: async () => ({ id: "", cancelled: true }),
-    form: async (_c: unknown, spec: Record<string, unknown>) => (prompts.push({ type: "form", payload: spec }), { id: "", cancelled: true }),
+    form: async (_c: unknown, spec: Record<string, unknown>) => {
+      prompts.push({ type: "form", payload: spec });
+      const key = keys.shift();
+      return key == null ? { id: "", cancelled: true } : { id: "", cancelled: false, values: { key } };
+    },
   };
   const view = new View(cam as never, sdk as never);
   view.connect(new Proxy({}, { get: () => () => undefined }) as AppActions);
@@ -50,7 +57,7 @@ const me: DlMe = { login: "octo", allowance: { tokensPerWeek: 50_000_000, usedTh
 describe("first run: one question", () => {
   // Every test gets its own empty config home under this temp dir; no config file is ever removed.
   let root: string;
-  const ENV = ["XDG_CONFIG_HOME", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "AUTOPILOT_PROVIDER", "AUTOPILOT_BASE_URL", "KIMIFLARE_BASE_URL"];
+  const ENV = ["XDG_CONFIG_HOME", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "AUTOPILOT_PROVIDER", "AUTOPILOT_BASE_URL", "KIMIFLARE_BASE_URL", "AUTOPILOT_DL_FREE_TOKEN", "AUTOPILOT_DL_FREE_URL"];
   const saved = Object.fromEntries(ENV.map((k) => [k, process.env[k]]));
   before(async () => {
     root = await mkdtemp(join(tmpdir(), "first-run-home-"));
@@ -79,7 +86,7 @@ describe("first run: one question", () => {
       firstRunChoices().map((c) => `${c.label} · ${c.description}`),
       [
         "Free — sign in with GitHub · DeepSeek V4.1 Flash, free to try, no credit card to start",
-        "Use my own API key · OpenRouter, Anthropic, OpenAI and more",
+        "Use my own API key · dl (existing key), OpenRouter, Anthropic, OpenAI and more",
         "Use your own GPUs · a private model on this machine, a server of yours, or your vLLM",
       ],
     );
@@ -107,16 +114,182 @@ describe("first run: one question", () => {
     view.dispose();
   });
 
-  it("own key opens the provider picker without the free tier, with the billing line; Esc goes back to the question", async () => {
+  it("own key offers dl keys with the billing line; Esc goes back to the question", async () => {
     await fresh();
     const { view, prompts, options } = await fakeView(["own-key", null, null]);
     assert.strictEqual(await view.firstRunSetup({ upgrading: false }), false);
-    assert.ok(!options(1).includes("directionally-local"), "no free-tier row on the own-key picker");
+    assert.ok(options(1).includes("directionally-local"), "existing dl keys are discoverable");
     assert.ok(options(1).includes("openrouter") && options(1).includes("anthropic"));
     assert.match(String(prompts[1]?.payload.subtitle), new RegExp(`^${OWN_KEY_BILLING_LINE.replace(/\./g, "\\.")}`));
     assert.strictEqual(prompts[2]?.payload.prompt, FIRST_RUN_QUESTION);
     assert.strictEqual(prompts[2]?.payload.default, undefined);
     view.dispose();
+  });
+
+  describe("existing dl key reconnect", () => {
+    const key = "dl_sk_dummy_long_lived_key";
+    const calls = () => ({
+      dlSignIn: async () => { assert.fail("no device/admission request for an existing key"); },
+      verify: async (id: ProviderId, token: string | undefined, source: KeySource) => ({ ok: true as const, connection: { id, key: token, source } }),
+      dlMe: async () => me,
+      dlFreeModels: async () => [],
+    });
+
+    it("logs out a saved OpenRouter key, restarts, and saves a pasted dl key without GitHub admission", async () => {
+      await fresh();
+      await patchPersistedConfig({ provider: "openrouter", openrouterApiKey: "sk-or-dummy-logged-out" });
+      assert.strictEqual(resolveActiveProvider(await loadConfig(), {}).apiKey, "sk-or-dummy-logged-out");
+      const loggedOut = logoutPatch(await readPersistedConfig());
+      assert.deepStrictEqual(loggedOut.removed, ["OpenRouter key"]);
+      await patchPersistedConfig(loggedOut.patch);
+      assert.strictEqual(await loadConfig(), null, "restart has no usable credentials");
+      const { view, prompts, options } = await fakeView(["own-key", "directionally-local", "key"], [key]);
+      let verified = 0;
+      view.providerCalls = { ...calls(), verify: async (id, token, source) => {
+        verified++;
+        assert.deepStrictEqual([id, token, source], ["directionally-local", key, "key"]);
+        return { ok: true, connection: { id, key: token, source } };
+      } };
+      assert.strictEqual(await view.firstRunSetup({ upgrading: false }), true);
+      assert.strictEqual(verified, 1);
+      assert.ok(options(1).includes("directionally-local"));
+      const form = prompts.find((p) => p.type === "form")!;
+      assert.strictEqual((form.payload.fields as Array<{ kind: string }>)[0]?.kind, "password");
+      assert.ok(JSON.stringify(form).includes("https://dl.new/keys"));
+      const cfg = await loadConfig();
+      assert.strictEqual(cfg?.providers?.["directionally-local"]?.apiKey, key);
+      const active = resolveActiveProvider(cfg, {});
+      assert.deepStrictEqual([active.baseUrl, active.apiKey], ["https://api.dl.new/v1", key]);
+      assert.strictEqual(llmAuthFromConfig(cfg!).customEndpoint?.apiKey, key);
+      view.dispose();
+    });
+
+    it("rejects pasted launch keys and arbitrary device tokens before verify and saves nothing", async () => {
+      for (const token of ["dl_ak_dummy_ephemeral", "eyJhbGciOiJIUzI1NiJ9.dummy.signature", "arbitrary-device-token"]) {
+        await fresh();
+        const { view, said } = await fakeView(["own-key", "directionally-local", "key", null, null, null], [token, null]);
+        let verified = 0;
+        view.providerCalls = { ...calls(), verify: async () => { verified++; assert.fail("invalid paste reached verify"); } };
+        assert.strictEqual(await view.firstRunSetup({ upgrading: false }), false);
+        assert.strictEqual(verified, 0);
+        assert.ok(said().some((s) => s.includes("long-lived dl_sk_")));
+        assert.strictEqual(await readPersistedConfig(), null);
+        view.dispose();
+      }
+    });
+
+    it("retries a revoked pasted key, then accepts its replacement", async () => {
+      await fresh();
+      const { view, said } = await fakeView(["own-key", "directionally-local", "key"], ["dl_sk_dummy_revoked", key]);
+      const seen: string[] = [];
+      view.providerCalls = { ...calls(), verify: async (id, token, source) => {
+        seen.push(token!);
+        return seen.length === 1 ? { ok: false, message: "Key revoked" } : { ok: true, connection: { id, key: token, source } };
+      } };
+      assert.strictEqual(await view.firstRunSetup({ upgrading: false }), true);
+      assert.deepStrictEqual(seen, ["dl_sk_dummy_revoked", key]);
+      assert.ok(said().includes("Key revoked"));
+      view.dispose();
+    });
+
+    it("a rejected dl key followed by backing out leaves no config file", async () => {
+      await fresh();
+      const { view, prompts, said } = await fakeView(["own-key", "directionally-local", "key", null, null, null], [key, null]);
+      let verified = 0;
+      view.providerCalls = { ...calls(), verify: async (id, token, source) => {
+        verified++;
+        assert.deepStrictEqual([id, token, source], ["directionally-local", key, "key"]);
+        return { ok: false, message: "dl rejected this key" };
+      } };
+      assert.strictEqual(await view.firstRunSetup({ upgrading: false }), false);
+      assert.strictEqual(verified, 1);
+      assert.ok(said().includes("dl rejected this key"));
+      assert.strictEqual(prompts.filter((p) => p.type === "form").length, 2, "retry form was cancelled");
+      assert.strictEqual(await readPersistedConfig(), null);
+      await assert.rejects(readFile(configPath(), "utf8"), { code: "ENOENT" });
+      view.dispose();
+    });
+
+    it("Esc from the method chooser returns through the provider list to the first question", async () => {
+      await fresh();
+      const { view, prompts } = await fakeView(["own-key", "directionally-local", null, null, null]);
+      view.providerCalls = calls();
+      assert.strictEqual(await view.firstRunSetup({ upgrading: false }), false);
+      assert.deepStrictEqual(prompts.filter((p) => p.type === "select").map((p) => p.payload.prompt),
+        [FIRST_RUN_QUESTION, "Choose your provider", "Connect dl", "Choose your provider", FIRST_RUN_QUESTION]);
+      view.dispose();
+    });
+
+    it("allows an existing dl key while Free is paused", async () => {
+      await fresh();
+      const { view } = await fakeView(["own-key", "directionally-local", "key"], [key]);
+      view.freeStatus = async () => ({ ...DL_STATUS_OPEN, free: "paused" });
+      view.providerCalls = calls();
+      assert.strictEqual(await view.firstRunSetup({ upgrading: false }), true);
+      assert.strictEqual((await readPersistedConfig())?.providers?.["directionally-local"]?.apiKey, key);
+      view.dispose();
+    });
+
+    it("returns from a free device denial and connects an existing dl key instead", async () => {
+      await fresh();
+      const { view, said } = await fakeView(["free", "own-key", "directionally-local", "key"], [key]);
+      let signIns = 0;
+      view.providerCalls = { ...calls(), dlSignIn: async () => { signIns++; throw new DlError("not_invited", dlDenialLine("not_invited")); } };
+      assert.strictEqual(await view.firstRunSetup({ upgrading: false }), true);
+      assert.strictEqual(signIns, 1);
+      assert.ok(said().some((s) => /existing dl key/.test(s)));
+      assert.ok(!said().some((s) => /needs an invite code/.test(s)));
+      view.dispose();
+    });
+
+    it("reuses saved or environment credentials without device login or persisting the environment", async () => {
+      for (const env of [false, true]) {
+        await fresh();
+        if (env) process.env.AUTOPILOT_DL_FREE_TOKEN = key;
+        const { view } = await fakeView(["saved"]);
+        let verified = 0;
+        view.providerCalls = { ...calls(), verify: async (id, token, source) => {
+          verified++;
+          assert.deepStrictEqual([token, source], [key, env ? "env" : "config"]);
+          return { ok: true, connection: { id, key: token, source } };
+        } };
+        const connect = (view as unknown as { connectProvider: (id: ProviderId, cfg: unknown, say: (s: string) => void) => Promise<unknown> }).connectProvider.bind(view);
+        assert.notStrictEqual(await connect("directionally-local", env ? null : { providers: { "directionally-local": { apiKey: key } } }, () => {}), "back");
+        assert.strictEqual(verified, 1);
+        assert.strictEqual(await readPersistedConfig(), null);
+        view.dispose();
+      }
+    });
+
+    it("a failed saved key returns to the chooser so it can be replaced", async () => {
+      await fresh();
+      const bad = "dl_sk_dummy_saved_revoked";
+      const { view } = await fakeView(["saved", "key"], [key]);
+      const seen: string[] = [];
+      view.providerCalls = { ...calls(), verify: async (id, token, source) => {
+        seen.push(token!);
+        return token === bad ? { ok: false, message: "Revoked" } : { ok: true, connection: { id, key: token, source } };
+      } };
+      const connect = (view as unknown as { connectProvider: (id: ProviderId, cfg: unknown, say: (s: string) => void) => Promise<unknown> }).connectProvider.bind(view);
+      assert.notStrictEqual(await connect("directionally-local", { providers: { "directionally-local": { apiKey: bad } } }, () => {}), "back");
+      assert.deepStrictEqual(seen, [bad, key]);
+      view.dispose();
+    });
+
+    it("still verifies signed-in device JWTs through the Free path", async () => {
+      await fresh();
+      const jwt = "eyJhbGciOiJIUzI1NiJ9.dummy.signature";
+      const { view } = await fakeView(["free"]);
+      let verified = 0;
+      view.providerCalls = { ...calls(), dlSignIn: async () => ({ key: jwt }), verify: async (id, token, source) => {
+        verified++;
+        assert.deepStrictEqual([token, source], [jwt, "signin"]);
+        return { ok: true, connection: { id, key: token, source } };
+      } };
+      assert.strictEqual(await view.firstRunSetup({ upgrading: false }), true);
+      assert.strictEqual(verified, 1);
+      view.dispose();
+    });
   });
 
   it("puts the invite line right under the sign-in line on the free tier", async () => {
@@ -508,18 +681,20 @@ describe("first run and /provider: the free tier's status", () => {
     view.dispose();
   });
 
-  it("/provider paused: the free row is last and choosing it says the message and shows the list again", async () => {
+  it("/provider paused: dl keys stay available but device admission is blocked", async () => {
     await fresh();
-    const { view, prompts, said } = await fakeView(["directionally-local", null]);
+    const { view, prompts, said } = await fakeView(["directionally-local", "signin", null, null]);
+    view.providerCalls = { ...view.providerCalls, dlSignIn: async () => { assert.fail("paused device sign-in must not start"); } };
     view.freeStatus = async () => paused;
     await (view as unknown as { providerSetup(): Promise<void> }).providerSetup();
     const options = prompts[0]!.payload.options as Option[];
-    assert.strictEqual(options.at(-1)?.value, "directionally-local");
-    assert.match(options.at(-1)!.label, /— paused$/);
-    assert.notStrictEqual(prompts[0]!.payload.default, "directionally-local");
-    assert.match(String(prompts[0]!.payload.subtitle), new RegExp(`^${paused.message.replace(/[.;]/g, "\\$&")} · `));
+    const dl = options.find((o) => o.value === "directionally-local");
+    assert.ok(dl && !dl.label.includes("paused"));
+    assert.strictEqual(prompts[1]?.payload.prompt, "Connect dl");
+    assert.ok((prompts[1]?.payload.options as Option[]).some((o) => o.value === "key"));
+    assert.strictEqual(prompts[2]?.payload.prompt, "Connect dl");
     assert.ok(said().includes(paused.message));
-    assert.strictEqual(prompts[1]?.payload.prompt, prompts[0]!.payload.prompt, "the list again");
+    assert.strictEqual(prompts[3]?.payload.prompt, prompts[0]!.payload.prompt, "the provider list again");
     view.dispose();
   });
 

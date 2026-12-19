@@ -44,17 +44,17 @@ export function isDlAutopilotKey(token: string | undefined | null): boolean {
  * made from it) in AUTOPILOT_DL_FREE_TOKEN.
  * The key is the provider: dl's plan, at api.dl.new, with no GitHub sign-in of Autopilot's own.
  */
-export function dlKeyMode(env: NodeJS.ProcessEnv = process.env): boolean {
-  return isDlApiKey(env.AUTOPILOT_DL_FREE_TOKEN);
+export function dlKeyMode(env: NodeJS.ProcessEnv = process.env, token = env.AUTOPILOT_DL_FREE_TOKEN): boolean {
+  return isDlApiKey(token);
 }
 
 /** The service origin: AUTOPILOT_DL_FREE_URL, else api.dl.new for a dl key, else the default (no trailing slash, no /v1). */
-export function dlOrigin(env: NodeJS.ProcessEnv = process.env): string {
+export function dlOrigin(env: NodeJS.ProcessEnv = process.env, token = env.AUTOPILOT_DL_FREE_TOKEN): string {
   const raw = env.AUTOPILOT_DL_FREE_URL?.trim();
-  return (raw || (dlKeyMode(env) ? DL_API_URL : DL_FREE_DEFAULT_URL)).replace(/\/+$/, "").replace(/\/v1$/, "");
+  return (raw || (dlKeyMode(env, token) ? DL_API_URL : DL_FREE_DEFAULT_URL)).replace(/\/+$/, "").replace(/\/v1$/, "");
 }
 
 /** The OpenAI-compatible base URL (origin + /v1). */
-export function dlApiBase(env: NodeJS.ProcessEnv = process.env): string {
-  return `${dlOrigin(env)}/v1`;
+export function dlApiBase(env: NodeJS.ProcessEnv = process.env, token = env.AUTOPILOT_DL_FREE_TOKEN): string {
+  return `${dlOrigin(env, token)}/v1`;
 }

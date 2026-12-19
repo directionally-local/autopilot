@@ -447,7 +447,7 @@ export function resolveActiveProvider(
     // AUTOPILOT_PROVIDER + AUTOPILOT_BASE_URL: a sandbox's Hotcell route; else AUTOPILOT_DL_FREE_URL.
     // A dl key (dl_sk_) goes to api.dl.new, never to a base URL a GitHub sign-in saved.
     const envBaseUrl = isProviderId(nonEmpty(env.AUTOPILOT_PROVIDER)?.toLowerCase()) ? nonEmpty(readEnv("BASE_URL", env)) : undefined;
-    baseUrl = envBaseUrl ?? (dlKeyMode(env) ? undefined : nonEmpty(cfg?.providers?.[id]?.baseUrl)) ?? dlApiBase(env);
+    baseUrl = envBaseUrl ?? (dlKeyMode(env, apiKey) || nonEmpty(env.AUTOPILOT_DL_FREE_URL) ? undefined : nonEmpty(cfg?.providers?.[id]?.baseUrl)) ?? dlApiBase(env, apiKey);
   } else if (id !== "openrouter" && id !== "requesty") {
     // AUTOPILOT_PROVIDER + AUTOPILOT_BASE_URL route a preset through another endpoint (a
     // gateway such as Hotcell's). Without AUTOPILOT_PROVIDER the URL alone means "custom".
