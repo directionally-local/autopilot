@@ -1,5 +1,13 @@
 # Changelog
 
+## [3.40.2](https://github.com/directionally-local/autopilot/compare/v3.40.1...v3.40.2) (2026-12-19)
+
+
+### Bug Fixes
+
+* **agent:** dedupe in-batch reads and skip stall guardrail on read-only briefs (ENG-543) ([#1375](https://github.com/directionally-local/autopilot/issues/1375)) ([ce0afa8](https://github.com/directionally-local/autopilot/commit/ce0afa8389db8fca9a3f3422a0b8a70b107896d2))
+* **tools:** resolve git guard branch from command target (ENG-825) ([#1378](https://github.com/directionally-local/autopilot/issues/1378)) ([a1119ab](https://github.com/directionally-local/autopilot/commit/a1119ab13cd31caf65207a7e9742c79632e996d4))
+
 ## [3.40.1](https://github.com/directionally-local/autopilot/compare/v3.40.0...v3.40.1) (2026-12-18)
 
 
