@@ -11,6 +11,8 @@ import { readEnv } from "../util/env.js";
 import { commandReadsSecret } from "../util/secret-guard.js";
 import { JobManager, type JobRecord } from "../jobs/manager.js";
 import { trackHandedOffJob } from "../jobs/handoff.js";
+import { collectGitInvocations, scopeKey, type ShellScope } from "./shell-commands.js";
+import { simpleCommands } from "../permissions/shell-commands.js";
 
 interface Args {
   command: string;
@@ -173,82 +175,211 @@ export function formatBashTitle(raw: string, maxWidth = 120): string {
  */
 export async function guardGitPush(command: string, ctx: ToolContext): Promise<ToolOutput | undefined> {
   const trimmed = command.trim();
-  if (!/\bgit\s+push\b/.test(trimmed)) return undefined;
+  if (!trimmed) return undefined;
 
   const allowed = ctx.allowDirectPush === true || readEnv("ALLOW_DIRECT_PUSH") === "1";
   if (allowed) return undefined;
 
-  const defaultBranch = await getDefaultBranch(ctx.cwd);
-  if (!defaultBranch) return undefined; // not a git repo or no origin/HEAD
+  const invocations = collectGitInvocations(trimmed, { kind: "local", cwd: ctx.cwd });
+  const branchCreated = new Set<string>();
+  let sawPush = false;
 
-  const target = parsePushTarget(trimmed);
-  if (!target) return undefined; // could not determine target — let git itself fail/succeed
+  for (const inv of invocations) {
+    if (inv.branchCreate) {
+      branchCreated.add(scopeKey(inv.scope));
+      continue;
+    }
+    if (inv.subcommand !== "push") continue;
+    sawPush = true;
+    const target = parsePushTargetArgs(inv.args);
+    if (!target) continue;
+    const key = scopeKey(inv.scope);
 
-  // --all / --mirror are treated conservatively: they may push the default branch.
-  if (target.kind === "all" || target.kind === "mirror") {
-    const hint = await getBranchProtectionHint(ctx.cwd, defaultBranch, ctx);
-    const msg =
-      `Blocked: \`${trimmed}\` may push the default branch (${defaultBranch}). ` +
-      `Create a feature branch, push it, and open a PR with \`github_create_pr\`. ` +
-      `To allow direct pushes, set \`allowDirectPush: true\` in config or run with \`AUTOPILOT_ALLOW_DIRECT_PUSH=1\`.` +
-      (hint ? `\n${hint}` : "");
-    return makeErrorOutput(msg);
+    let checkCwd: string;
+    let defaultBranch: string | undefined;
+    if (inv.scope.kind === "local" && inv.scope.cwd) {
+      checkCwd = inv.scope.cwd;
+      defaultBranch = await getDefaultBranch(checkCwd);
+    } else {
+      // ssh or a dynamic local path: an explicit ref can still be compared with the
+      // default branch. A bare push depends on the target repo's checked-out branch,
+      // which we cannot inspect here; don't guess from the session's main checkout.
+      if (target.kind === "current") {
+        if (branchCreated.has(key)) continue;
+        return makeErrorOutput(unresolvedPushMessage(trimmed, inv.scope));
+      }
+      checkCwd = ctx.cwd;
+      defaultBranch = await getDefaultBranch(checkCwd);
+    }
+    if (!defaultBranch) continue; // not a git repo or no origin/HEAD
+
+    // --all / --mirror are treated conservatively: they may push the default branch.
+    if (target.kind === "all" || target.kind === "mirror") {
+      const hint = await getBranchProtectionHint(checkCwd, defaultBranch, ctx);
+      const msg =
+        `Blocked: \`${trimmed}\` may push the default branch (${defaultBranch}). ` +
+        `Create a feature branch, push it, and open a PR with \`github_create_pr\`. ` +
+        `To allow direct pushes, set \`allowDirectPush: true\` in config or run with \`AUTOPILOT_ALLOW_DIRECT_PUSH=1\`.` +
+        (hint ? `\n${hint}` : "");
+      return makeErrorOutput(msg);
+    }
+
+    if (target.kind === "current" && branchCreated.has(key)) continue;
+    const targetBranch = target.kind === "current" ? await getCurrentBranch(checkCwd) : target.ref;
+    if (!targetBranch) continue;
+
+    if (targetBranch === defaultBranch) {
+      const hint = await getBranchProtectionHint(checkCwd, defaultBranch, ctx);
+      const msg =
+        `Blocked: \`${trimmed}\` would push directly to the default branch (${defaultBranch}). ` +
+        `Create a feature branch, push it, and open a PR with \`github_create_pr\`. ` +
+        `To allow direct pushes, set \`allowDirectPush: true\` in config or run with \`AUTOPILOT_ALLOW_DIRECT_PUSH=1\`.` +
+        (hint ? `\n${hint}` : "");
+      return makeErrorOutput(msg);
+    }
   }
 
-  const targetBranch = target.kind === "current" ? await getCurrentBranch(ctx.cwd) : target.ref;
-  if (!targetBranch) return undefined;
-
-  if (targetBranch === defaultBranch) {
-    const hint = await getBranchProtectionHint(ctx.cwd, defaultBranch, ctx);
-    const msg =
-      `Blocked: \`${trimmed}\` would push directly to the default branch (${defaultBranch}). ` +
-      `Create a feature branch, push it, and open a PR with \`github_create_pr\`. ` +
-      `To allow direct pushes, set \`allowDirectPush: true\` in config or run with \`AUTOPILOT_ALLOW_DIRECT_PUSH=1\`.` +
-      (hint ? `\n${hint}` : "");
-    return makeErrorOutput(msg);
+  if (!sawPush) {
+    for (const inv of simpleGitInvocations(trimmed)) {
+      if (inv.subcommand !== "push") continue;
+      if (!parsePushTargetArgs(inv.args)) continue;
+      return makeErrorOutput(unresolvedPushMessage(trimmed, { kind: "local", cwd: null }));
+    }
   }
 
   return undefined;
+}
+
+/** Git invocations found by the general permissions parser (includes command substitutions). */
+function simpleGitInvocations(command: string): { subcommand: string; args: string[] }[] {
+  const found: { subcommand: string; args: string[] }[] = [];
+  for (const cmd of simpleCommands(command)) {
+    if (cmd.name !== "git") continue;
+    const argv = cmd.argv;
+    let i = 1;
+    while (i < argv.length) {
+      const opt = argv[i]!;
+      if (opt === "-C" || opt === "-c" || opt === "--git-dir" || opt === "--work-tree" ||
+        opt === "--namespace" || opt === "--config-env" || opt === "--exec-path") {
+        i += 2;
+        continue;
+      }
+      if (opt.startsWith("-")) {
+        i++;
+        continue;
+      }
+      break;
+    }
+    const subcommand = argv[i];
+    if (!subcommand) continue;
+    found.push({ subcommand, args: argv.slice(i + 1) });
+  }
+  return found;
+}
+
+/** The commit-like action a git invocation performs, or undefined when it does not commit. */
+function commitVerb(subcommand: string, args: string[]): string | undefined {
+  if (subcommand === "commit") return "commit";
+  if (subcommand === "merge" || subcommand === "rebase" || subcommand === "cherry-pick" || subcommand === "revert") {
+    // `git merge --abort`, `git rebase --continue`, ... do not create commits.
+    if (args.some((a) => a === "--abort" || a === "--continue" || a === "--skip" || a === "--quit")) return undefined;
+    return subcommand;
+  }
+  if (subcommand === "reset" && args.includes("--hard")) return "reset --hard";
+  return undefined;
+}
+
+function unresolvedCommitMessage(verb: string, scope: ShellScope): string {
+  if (scope.kind === "remote") {
+    const where = scope.cwd ? ` in ${scope.cwd} on ${scope.host}` : ` on ${scope.host}`;
+    return (
+      `Blocked: cannot verify the branch for \`git ${verb}\` in an ssh command${where}; the commit guard can only inspect local repositories. ` +
+      `Run the commit from a local checkout, include \`git switch -c <name>\` (or \`git checkout -b <name>\`) in the remote command, ` +
+      `or set \`allowDirectPush: true\` in config or run with \`AUTOPILOT_ALLOW_DIRECT_PUSH=1\`.`
+    );
+  }
+  return (
+    `Blocked: cannot verify the branch for \`git ${verb}\` because the target directory could not be resolved from the command. ` +
+    `Use a literal path (or ~/$HOME), create a feature branch first (\`git switch -c <name>\`), ` +
+    `or set \`allowDirectPush: true\` in config or run with \`AUTOPILOT_ALLOW_DIRECT_PUSH=1\`.`
+  );
+}
+
+function unresolvedPushMessage(command: string, scope: ShellScope): string {
+  const where = scope.kind === "remote"
+    ? ` in an ssh command${scope.cwd ? ` (${scope.cwd} on ${scope.host})` : ` on ${scope.host}`}`
+    : " because the target directory could not be resolved";
+  return (
+    `Blocked: cannot verify the branch for \`${command}\`${where}; the push guard can only inspect local repositories. ` +
+    `Push an explicit feature branch (\`git push origin <branch>\`), run from a local checkout, ` +
+    `or set \`allowDirectPush: true\` in config or run with \`AUTOPILOT_ALLOW_DIRECT_PUSH=1\`.`
+  );
 }
 
 /**
  * Detect git commands that create commits or rewrite history on the current
  * branch and block them when that branch is the repository's default branch.
  * Complements guardGitPush: a commit on `main` is just as unwanted as a push
- * to it when the user prefers pull requests. Returns a blocked ToolOutput when
- * the command should not proceed; returns undefined otherwise.
+ * to it when the user prefers pull requests. Resolves the directory each git
+ * command actually runs in (leading `cd`, `git -C`, nested `bash -c`/ssh);
+ * commands in a context the guard cannot inspect are refused with an
+ * actionable message rather than judged against the session's checkout.
+ * Returns a blocked ToolOutput when the command should not proceed; returns
+ * undefined otherwise.
  */
 export async function guardGitCommit(command: string, ctx: ToolContext): Promise<ToolOutput | undefined> {
-  const trimmed = command.trim();
-  const verbMatch = COMMIT_VERBS.exec(trimmed);
-  const hardReset = HARD_RESET.test(trimmed);
-  if (!verbMatch && !hardReset) return undefined;
-
   // `preferPullRequests` defaults to true; allowDirectPush is the explicit opt-out.
   if (ctx.preferPullRequests === false) return undefined;
   const allowed = ctx.allowDirectPush === true || readEnv("ALLOW_DIRECT_PUSH") === "1";
   if (allowed) return undefined;
 
-  // `git merge --abort`, `git rebase --continue`, ... do not create commits.
-  if (/\s--(?:abort|continue|skip|quit)\b/.test(trimmed)) return undefined;
+  const trimmed = command.trim();
+  if (!trimmed) return undefined;
 
-  const verbIndex = hardReset ? trimmed.search(HARD_RESET) : trimmed.search(COMMIT_VERBS);
-  // `git switch -c feat && git commit` lands on the new branch, not the default one.
-  const createIndex = trimmed.search(BRANCH_CREATE);
-  if (createIndex >= 0 && createIndex < verbIndex) return undefined;
+  const invocations = collectGitInvocations(trimmed, { kind: "local", cwd: ctx.cwd });
+  const branchCreated = new Set<string>();
+  let sawCommit = false;
 
-  const defaultBranch = await resolveDefaultBranch(ctx.cwd);
-  if (!defaultBranch) return undefined; // not a git repo or no default branch to protect
+  for (const inv of invocations) {
+    if (inv.branchCreate) {
+      branchCreated.add(scopeKey(inv.scope));
+      continue;
+    }
+    const verb = commitVerb(inv.subcommand, inv.args);
+    if (!verb) continue;
+    sawCommit = true;
+    const key = scopeKey(inv.scope);
+    // `git switch -c feat && git commit` lands on the new branch, not the default one.
+    if (branchCreated.has(key)) continue;
 
-  const current = await getCurrentBranch(ctx.cwd);
-  if (!current || current !== defaultBranch) return undefined;
+    if (inv.scope.kind === "remote" || !inv.scope.cwd) {
+      return makeErrorOutput(unresolvedCommitMessage(verb, inv.scope));
+    }
 
-  const verb = hardReset ? "reset --hard" : verbMatch![1]!;
-  const msg =
-    `Blocked: \`git ${verb}\` on the default branch (${defaultBranch}). ` +
-    `Create a feature branch first (\`git switch -c <name>\`), then commit and open a PR with \`github_create_pr\`. ` +
-    `To allow direct commits, set \`allowDirectPush: true\` in config or run with \`AUTOPILOT_ALLOW_DIRECT_PUSH=1\`.`;
-  return makeErrorOutput(msg);
+    const defaultBranch = await resolveDefaultBranch(inv.scope.cwd);
+    if (!defaultBranch) continue; // not a git repo or no default branch to protect
+
+    const current = await getCurrentBranch(inv.scope.cwd);
+    if (!current || current !== defaultBranch) continue;
+
+    const where = inv.scope.cwd === ctx.cwd ? "" : ` in ${inv.scope.cwd}`;
+    const msg =
+      `Blocked: \`git ${verb}\` on the default branch (${defaultBranch})${where}. ` +
+      `Create a feature branch first (\`git switch -c <name>\`), then commit and open a PR with \`github_create_pr\`. ` +
+      `To allow direct commits, set \`allowDirectPush: true\` in config or run with \`AUTOPILOT_ALLOW_DIRECT_PUSH=1\`.`;
+    return makeErrorOutput(msg);
+  }
+
+  // A commit inside a context we could not place (for example a quoted command
+  // substitution): refuse with an actionable message instead of missing it.
+  if (!sawCommit) {
+    for (const inv of simpleGitInvocations(trimmed)) {
+      const verb = commitVerb(inv.subcommand, inv.args);
+      if (verb) return makeErrorOutput(unresolvedCommitMessage(verb, { kind: "local", cwd: null }));
+    }
+  }
+
+  return undefined;
 }
 
 /** Search tools that recurse when asked. find/fd recurse by default.
@@ -365,11 +496,6 @@ export function guardSweep(command: string): ToolOutput | undefined {
   return undefined;
 }
 
-/** Commit-creating or history-rewriting git verbs, including `git -C dir <verb>`. */
-const COMMIT_VERBS = /\bgit\b(?:\s+-[cC]\s+\S+)*\s+(commit|merge|rebase|cherry-pick|revert)\b/;
-const HARD_RESET = /\bgit\b(?:\s+-[cC]\s+\S+)*\s+reset\b[^&;|]*\s--hard\b/;
-const BRANCH_CREATE = /\bgit\b(?:\s+-[cC]\s+\S+)*\s+(?:switch\s+-[cC]|checkout\s+-[bB])\b/;
-
 /**
  * The branch the guard protects. Prefers origin/HEAD; for a local-only repo
  * (or one where origin/HEAD is unset) falls back to main/master when that is
@@ -388,16 +514,28 @@ function makeErrorOutput(message: string): ToolOutput {
 }
 
 async function execOnce(command: string, cwd: string): Promise<string | undefined> {
-  return new Promise((resolve) => {
-    const child = spawn("bash", ["-lc", command], { cwd });
-    let out = "";
-    child.stdout.on("data", (d: Buffer) => {
-      out += d.toString("utf8");
-    });
-    child.on("close", (code) => {
-      if (code !== 0) return resolve(undefined);
-      resolve(out.trim() || undefined);
-    });
+  return new Promise((resolveOnce) => {
+    let settled = false;
+    const finish = (value: string | undefined): void => {
+      if (settled) return;
+      settled = true;
+      resolveOnce(value);
+    };
+    try {
+      const child = spawn("bash", ["-lc", command], { cwd });
+      let out = "";
+      child.stdout.on("data", (d: Buffer) => {
+        out += d.toString("utf8");
+      });
+      // A missing/inaccessible working directory emits "error" instead of "close".
+      child.on("error", () => finish(undefined));
+      child.on("close", (code) => {
+        if (code !== 0) return finish(undefined);
+        finish(out.trim() || undefined);
+      });
+    } catch {
+      finish(undefined);
+    }
   });
 }
 
@@ -495,66 +633,59 @@ async function getBranchProtectionHint(cwd: string, branch: string, ctx: ToolCon
 
 export type PushTarget = { kind: "current" } | { kind: "ref"; ref: string } | { kind: "all" } | { kind: "mirror" };
 
+function parsePushTargetArgs(tokens: string[]): PushTarget | undefined {
+  const options = new Set<string>();
+  const positional: string[] = [];
+  let i = 0;
+
+  while (i < tokens.length) {
+    const tok = tokens[i]!;
+    if (tok === "--") {
+      i++;
+      while (i < tokens.length) {
+        positional.push(tokens[i]!);
+        i++;
+      }
+      break;
+    }
+    if (tok.startsWith("-")) {
+      if (tok === "--all") options.add("all");
+      else if (tok === "--mirror") options.add("mirror");
+      else if (tok === "--delete" || tok === "-d") options.add("delete");
+      // option may consume next token as its value
+      const needsArg = /^-[A-Za-z]$/.test(tok) && !/[dutq]/.test(tok.charAt(1));
+      i++;
+      if (needsArg && i < tokens.length) i++;
+      continue;
+    }
+    positional.push(tok);
+    i++;
+  }
+
+  if (options.has("all")) return { kind: "all" };
+  if (options.has("mirror")) return { kind: "mirror" };
+
+  // positional: [remote] [refspec ...]
+  const refspecs = positional.slice(1);
+  if (refspecs.length === 0) return { kind: "current" };
+
+  // Use the last refspec; for `git push origin src:dst` we care about dst.
+  const last = refspecs[refspecs.length - 1]!;
+  if (last.includes(":")) {
+    const dst = last.split(":").pop()!;
+    if (!dst) return { kind: "current" }; // e.g. ":branch" is delete
+    return { kind: "ref", ref: dst.replace(/^\+/, "").replace(/^refs\/heads\//, "") };
+  }
+  return { kind: "ref", ref: last.replace(/^refs\/heads\//, "") };
+}
+
 export function parsePushTarget(command: string): PushTarget | undefined {
   // Look at the `git push` segment of a compound command: `cd sub && git push
   // origin main` must be guarded just like a bare `git push origin main`.
-  const segments = command
-    .split(/&&|\|\||;|\n/)
-    .map((s) => s.trim().replace(/^\(+/, "").replace(/\)+$/, "").trim());
-
-  for (const segment of segments) {
-    const tokens = segment.split(/\s+/);
-    if (tokens[0] !== "git") continue;
-    let i = 1;
-    // `git -C dir push`, `git -c key=value push`
-    while (i < tokens.length && (tokens[i] === "-C" || tokens[i] === "-c")) i += 2;
-    if (tokens[i] !== "push") continue;
-    i++;
-
-    const options = new Set<string>();
-    const positional: string[] = [];
-
-    while (i < tokens.length) {
-      const tok = tokens[i]!;
-      if (tok === "--") {
-        i++;
-        while (i < tokens.length) {
-          positional.push(tokens[i]!);
-          i++;
-        }
-        break;
-      }
-      if (tok.startsWith("-")) {
-        if (tok === "--all") options.add("all");
-        else if (tok === "--mirror") options.add("mirror");
-        else if (tok === "--delete" || tok === "-d") options.add("delete");
-        // option may consume next token as its value
-        const needsArg = /^-[A-Za-z]$/.test(tok) && !/[dutq]/.test(tok.charAt(1));
-        i++;
-        if (needsArg && i < tokens.length) i++;
-        continue;
-      }
-      positional.push(tok);
-      i++;
-    }
-
-    if (options.has("all")) return { kind: "all" };
-    if (options.has("mirror")) return { kind: "mirror" };
-
-    // positional: [remote] [refspec ...]
-    const refspecs = positional.slice(1);
-    if (refspecs.length === 0) return { kind: "current" };
-
-    // Use the last refspec; for `git push origin src:dst` we care about dst.
-    const last = refspecs[refspecs.length - 1]!;
-    if (last.includes(":")) {
-      const dst = last.split(":").pop()!;
-      if (!dst) return { kind: "current" }; // e.g. ":branch" is delete
-      return { kind: "ref", ref: dst.replace(/^\+/, "").replace(/^refs\/heads\//, "") };
-    }
-    return { kind: "ref", ref: last.replace(/^refs\/heads\//, "") };
+  for (const inv of collectGitInvocations(command, { kind: "local", cwd: "/" })) {
+    if (inv.subcommand !== "push") continue;
+    return parsePushTargetArgs(inv.args);
   }
-
   return undefined;
 }
 
