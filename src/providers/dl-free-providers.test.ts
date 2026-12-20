@@ -9,6 +9,9 @@ import {
   cachedDlProviders,
   dlServedModelEntry,
   fetchDlServedModels,
+  readDlServedModels,
+  dlCatalogIdentity,
+  dlCatalogStatusLine,
   loadDlCatalog,
   dlAccessAllowed,
   dlFreeModelOption,
@@ -27,7 +30,7 @@ import {
   lockedDlProModels,
 } from "./dl-free-providers.js";
 
-import { describeDlError, parseDlError } from "./directionally-local.js";
+import { DL_AUTOPILOT_KEY_EXPIRED_LINE, DL_KEY_REFUSED_LINE, describeDlError, parseDlError } from "./directionally-local.js";
 import { dlHeadlessLine } from "./dl-growth.js";
 
 const env = { AUTOPILOT_DL_FREE_URL: "https://free.test" } as NodeJS.ProcessEnv;
@@ -241,7 +244,10 @@ describe("free models this Autopilot doesn't know yet", () => {
       url.endsWith("/v1/providers")
         ? json(withKimi)
         : json({ object: "list", data: [{ id: "deepseek/deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash" }, { id: kimi.id, name: "Kimi K3.1 Pro", context_window: 262_144 }] })) as unknown as typeof fetch;
-    const catalog = await loadDlCatalog("tok", { fetchImpl, env });
+    const loaded = await loadDlCatalog("tok", { fetchImpl, env });
+    assert.equal(loaded.result.ok, true);
+    assert.equal(loaded.identity, dlCatalogIdentity("tok", env));
+    const catalog = loaded.models;
     const ids = catalog.map((m) => m.id);
     assert.ok(ids.includes("deepseek/deepseek-v4.1-flash-1017") && ids.includes("gpt-6-luna"), "built-in models stay");
     const entry = catalog.find((m) => m.id === kimi.id)!;
@@ -252,13 +258,111 @@ describe("free models this Autopilot doesn't know yet", () => {
     const offline = (async () => {
       throw new TypeError("fetch failed");
     }) as unknown as typeof fetch;
-    assert.deepEqual((await loadDlCatalog("tok", { fetchImpl: offline, env })).map((m) => m.id), ids.filter((id) => id !== kimi.id));
-    assert.deepEqual((await loadDlCatalog(undefined, { fetchImpl, env })).map((m) => m.id), ids.filter((id) => id !== kimi.id));
+    const failed = await loadDlCatalog("tok", { fetchImpl: offline, env });
+    assert.equal(failed.result.ok, false);
+    assert.deepEqual(failed.models.map((m) => m.id), ids.filter((id) => id !== kimi.id));
+    const noToken = await loadDlCatalog(undefined, { fetchImpl, env });
+    assert.equal(noToken.identity, null);
+    assert.equal(noToken.result.ok, true);
+    assert.deepEqual(noToken.models.map((m) => m.id), ids.filter((id) => id !== kimi.id));
   });
 
   it("fetchDlServedModels keeps name and limits", async () => {
     const fetchImpl = (async () => json({ data: [{ id: "a", name: "A", context_window: 1000, max_output_tokens: 100 }, { id: "b" }, { nope: 1 }] })) as unknown as typeof fetch;
     assert.deepEqual(await fetchDlServedModels("tok", { fetchImpl, env }), [{ id: "a", name: "A", contextWindow: 1000, maxOutputTokens: 100 }, { id: "b" }]);
+  });
+
+  it("readDlServedModels: ok with one model, and an empty data array is an authoritative ok", async () => {
+    const one = (async () => json({ data: [{ id: "a", name: "A" }] })) as unknown as typeof fetch;
+    assert.deepEqual(await readDlServedModels("tok", { fetchImpl: one, env }), { ok: true, models: [{ id: "a", name: "A" }] });
+    const empty = (async () => json({ data: [] })) as unknown as typeof fetch;
+    assert.deepEqual(await readDlServedModels("tok", { fetchImpl: empty, env }), { ok: true, models: [] });
+    assert.equal(await fetchDlServedModels("tok", { fetchImpl: empty, env }), undefined, "the old wrapper still treats empty as undefined");
+  });
+
+  it("readDlServedModels: 401 and 403 are auth problems with the service's code", async () => {
+    const unauthorized = (async () => json({ error: { code: "invalid_token" } }, 401)) as unknown as typeof fetch;
+    assert.deepEqual(await readDlServedModels("tok", { fetchImpl: unauthorized, env }), {
+      ok: false,
+      problem: { kind: "auth", status: 401, code: "invalid_token", message: "dl answered HTTP 401" },
+    });
+    const forbidden = (async () => json({ error: { code: "not_invited" } }, 403)) as unknown as typeof fetch;
+    assert.deepEqual(await readDlServedModels("tok", { fetchImpl: forbidden, env }), {
+      ok: false,
+      problem: { kind: "auth", status: 403, code: "not_invited", message: "dl answered HTTP 403" },
+    });
+  });
+
+  it("readDlServedModels: 503 is an http problem, a thrown error is a network problem", async () => {
+    const unavailable = (async () => json({ error: { code: "overloaded" } }, 503)) as unknown as typeof fetch;
+    assert.deepEqual(await readDlServedModels("tok", { fetchImpl: unavailable, env }), {
+      ok: false,
+      problem: { kind: "unavailable", reason: "http", status: 503, message: "dl answered HTTP 503" },
+    });
+    const offline = (async () => {
+      throw new Error("boom");
+    }) as unknown as typeof fetch;
+    assert.deepEqual(await readDlServedModels("tok", { fetchImpl: offline, env }), {
+      ok: false,
+      problem: { kind: "unavailable", reason: "network", message: "boom" },
+    });
+  });
+
+  it("readDlServedModels: non-JSON and junk data are malformed", async () => {
+    const nonJson = (async () => new Response("not json", { status: 200, headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
+    assert.deepEqual(await readDlServedModels("tok", { fetchImpl: nonJson, env }), {
+      ok: false,
+      problem: { kind: "unavailable", reason: "malformed", message: "dl returned an unexpected model list" },
+    });
+    const junk = (async () => json({ data: "junk" })) as unknown as typeof fetch;
+    assert.deepEqual(await readDlServedModels("tok", { fetchImpl: junk, env }), {
+      ok: false,
+      problem: { kind: "unavailable", reason: "malformed", message: "dl returned an unexpected model list" },
+    });
+    const allBad = (async () => json({ data: [{ nope: 1 }] })) as unknown as typeof fetch;
+    assert.deepEqual(await readDlServedModels("tok", { fetchImpl: allBad, env }), {
+      ok: false,
+      problem: { kind: "unavailable", reason: "malformed", message: "dl returned an unexpected model list" },
+    });
+  });
+
+  it("dlCatalogStatusLine: ok is empty; auth names the key problem; unavailable and stale say why", () => {
+    assert.equal(dlCatalogStatusLine({ state: "ok", providerId: "directionally-local", fetchedAt: 1 }), "");
+    const skEnv = { AUTOPILOT_DL_FREE_TOKEN: `dl_sk_abc_aaaaaaaaaaaa_${"A".repeat(43)}`, AUTOPILOT_LAUNCHED_BY: "dl" } as NodeJS.ProcessEnv;
+    const skLine = dlCatalogStatusLine(
+      { state: "auth", providerId: "directionally-local", problem: { kind: "auth", status: 401, code: "invalid_token", message: "dl answered HTTP 401" } },
+      skEnv,
+    );
+    assert.ok(skLine.includes(DL_KEY_REFUSED_LINE));
+    const akEnv = { AUTOPILOT_DL_FREE_TOKEN: `dl_ak_abc_aaaaaaaaaaaa_${"B".repeat(43)}`, AUTOPILOT_LAUNCHED_BY: "dl" } as NodeJS.ProcessEnv;
+    const akLine = dlCatalogStatusLine(
+      { state: "auth", providerId: "directionally-local", problem: { kind: "auth", status: 401, code: "invalid_token", message: "dl answered HTTP 401" } },
+      akEnv,
+    );
+    assert.ok(akLine.includes(DL_AUTOPILOT_KEY_EXPIRED_LINE));
+    const unavailable = dlCatalogStatusLine(
+      { state: "unavailable", providerId: "directionally-local", problem: { kind: "unavailable", reason: "http", status: 503, message: "dl answered HTTP 503" } },
+      env,
+    );
+    assert.match(unavailable, /HTTP 503/);
+    assert.match(unavailable, /built-in/);
+    const stale = dlCatalogStatusLine(
+      { state: "stale", providerId: "directionally-local", fetchedAt: Date.parse("2026-12-21T07:02:00Z"), problem: { kind: "unavailable", reason: "network", message: "boom" } },
+      env,
+      { timeZone: "UTC" },
+    );
+    assert.match(stale, /last known list/);
+    assert.match(stale, /07:02/);
+  });
+
+  it("dlCatalogIdentity and status never carry the raw token", () => {
+    const KEY = `dl_sk_abc_aaaaaaaaaaaa_${"A".repeat(43)}`;
+    const KEY2 = `dl_sk_abc_aaaaaaaaaaaa_${"B".repeat(43)}`;
+    const id = dlCatalogIdentity(KEY, env);
+    assert.ok(!id.includes(KEY));
+    assert.notEqual(id, dlCatalogIdentity(KEY2, env));
+    const status = { state: "auth", providerId: "directionally-local", problem: { kind: "auth", status: 401, code: "invalid_token", message: "dl answered HTTP 401" } } as const;
+    assert.ok(!JSON.stringify(status).includes(KEY));
   });
 });
 
@@ -345,7 +449,7 @@ describe("dl Pro only models (Kimi K3.1 Pro)", () => {
       if (String(url).endsWith("/v1/providers")) return json(providersBody);
       return json({ object: "list", data: [{ id: "deepseek/deepseek-v4.1-flash-1017" }] });
     }) as typeof fetch;
-    const catalog = await loadDlCatalog("tok", { fetchImpl, env });
+    const catalog = (await loadDlCatalog("tok", { fetchImpl, env })).models;
     const kimi = catalog.filter((m) => m.id === KIMI);
     assert.equal(kimi.length, 1);
     assert.equal(kimi[0]!.name, "Kimi K3.1 Pro (Pro)");

@@ -17,7 +17,17 @@
 
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
-import { registerProviderModels, type ModelEntry } from "./registry.js";
+import {
+  activeProviderCatalog,
+  getProviderCatalogIdentity,
+  getProviderCatalogStatus,
+  listModels,
+  registerProviderModels,
+  setProviderCatalogStatus,
+  type ModelEntry,
+  type ProviderCatalogStatus,
+} from "./registry.js";
+import type { DlCatalogLoad } from "../providers/dl-free-providers.js";
 import { contextLengthOf } from "./local-context.js";
 import { MODELS_DEV_SNAPSHOT } from "./models-dev-snapshot.js";
 import { PROVIDER_PRESETS, type ProviderId } from "../providers/presets.js";
@@ -302,6 +312,7 @@ export async function ensureProviderCatalog(
   const preset = PROVIDER_PRESETS[id];
   const impl = fetchImpl ?? fetch;
   let models: ModelEntry[] = [];
+  let dlLoaded: DlCatalogLoad | undefined;
   try {
     if (preset.catalog === "models.dev" && preset.modelsDevId) {
       const p = await loadModelsDevProvider(preset.modelsDevId, { fetchImpl: impl });
@@ -322,11 +333,12 @@ export async function ensureProviderCatalog(
       // Free only: the models the free tier serves, never anything else. Built in, plus any
       // model /v1/models serves this person that this Autopilot doesn't know yet.
       const { loadDlCatalog } = await import("../providers/dl-free-providers.js");
-      models = await loadDlCatalog(endpoint.apiKey, {
+      dlLoaded = await loadDlCatalog(endpoint.apiKey, {
         ...(fetchImpl ? { fetchImpl } : {}),
         ...(resolver ? { resolver } : {}),
         ...(warnings ? { warnings } : {}),
       });
+      models = dlLoaded.models;
     } else if (preset.catalog === "ollama" && endpoint.baseUrl) {
       models = await discoverOllamaModels(endpoint.baseUrl, impl);
     } else if ((preset.catalog === "openai-models" || preset.catalog === "none") && endpoint.baseUrl) {
@@ -334,6 +346,32 @@ export async function ensureProviderCatalog(
     }
   } catch {
     models = [];
+  }
+  if (dlLoaded) {
+    const now = Date.now();
+    if (dlLoaded.result.ok) {
+      registerProviderModels(id, dlLoaded.models, {
+        ...(dlLoaded.identity ? { identity: dlLoaded.identity } : {}),
+        status: { state: "ok", providerId: id, fetchedAt: now },
+      });
+      return dlLoaded.models.length;
+    }
+    const problem = dlLoaded.result.problem;
+    const prev = getProviderCatalogStatus();
+    const sameCatalog = dlLoaded.identity !== null && activeProviderCatalog() === id && getProviderCatalogIdentity() === dlLoaded.identity;
+    if (problem.kind === "unavailable" && sameCatalog && prev && (prev.state === "ok" || prev.state === "stale")) {
+      setProviderCatalogStatus({ state: "stale", providerId: id, fetchedAt: prev.fetchedAt, problem });
+      return listModels().length;
+    }
+    const status: ProviderCatalogStatus =
+      problem.kind === "auth"
+        ? { state: "auth", providerId: id, problem }
+        : { state: "unavailable", providerId: id, problem };
+    registerProviderModels(id, dlLoaded.models, {
+      ...(dlLoaded.identity ? { identity: dlLoaded.identity } : {}),
+      status,
+    });
+    return dlLoaded.models.length;
   }
   registerProviderModels(id, models);
   return models.length;

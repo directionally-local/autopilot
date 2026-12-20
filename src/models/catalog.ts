@@ -6,6 +6,7 @@
  */
 
 import { providerIdOf, type LlmAuth } from "../agent/llm-auth.js";
+import { isDlAutopilotKey } from "../providers/dl-endpoint.js";
 import { registerProviderModels } from "./registry.js";
 
 export async function ensureCatalogForProvider(auth: LlmAuth, fetchImpl: typeof fetch = fetch): Promise<void> {
@@ -25,7 +26,13 @@ export async function ensureCatalogForProvider(auth: LlmAuth, fetchImpl: typeof 
     }
     default: {
       const { ensureProviderCatalog } = await import("./provider-catalog.js");
-      await ensureProviderCatalog(id, auth.customEndpoint ?? {}, fetchImpl);
+      let endpoint: { baseUrl?: string; apiKey?: string } = auth.customEndpoint ?? {};
+      if (id === "directionally-local" && isDlAutopilotKey(endpoint.apiKey)) {
+        const { dlAccessToken } = await import("../providers/directionally-local.js");
+        const fresh = await dlAccessToken().catch(() => undefined);
+        if (fresh) endpoint = { ...endpoint, apiKey: fresh };
+      }
+      await ensureProviderCatalog(id, endpoint, fetchImpl);
     }
   }
 }

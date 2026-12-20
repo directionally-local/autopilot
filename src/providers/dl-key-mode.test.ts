@@ -217,8 +217,8 @@ describe("dl key mode: the plan", () => {
 
 describe("dl key mode: models", () => {
   it("lists exactly what the plan serves, DeepSeek first, without (free)", () => {
-    const ids = (served: Array<{ id: string; name?: string }> | undefined) => dlPlanCatalog(served, null).map((m) => `${m.id}|${m.name}`);
-    assert.deepEqual(ids(undefined), ["deepseek/deepseek-v4.1-flash-1017|DeepSeek V4.1 Flash"]);
+    const ids = (served: Array<{ id: string; name?: string }>) => dlPlanCatalog(served, null).map((m) => `${m.id}|${m.name}`);
+    assert.deepEqual(ids([]), ["deepseek/deepseek-v4.1-flash-1017|DeepSeek V4.1 Flash"]);
     assert.deepEqual(ids([{ id: "deepseek/deepseek-v4.1-flash-1017" }]), ["deepseek/deepseek-v4.1-flash-1017|DeepSeek V4.1 Flash"]);
     assert.deepEqual(ids([{ id: "moonshotai/kimi-k3.1-pro", name: "Kimi K3.1" }, { id: "deepseek/deepseek-v4.1-flash-1017" }, { id: "gpt-6.1-sol" }]), [
       "deepseek/deepseek-v4.1-flash-1017|DeepSeek V4.1 Flash",

@@ -65,7 +65,9 @@ import { listSessions, loadSession, makeSessionId, saveSession, sessionsDir, typ
 import { isBlockedInPlanMode, type Mode } from "../mode.js";
 import { resolvePermission } from "../ui/use-permission-controller.js";
 import { ensureCatalogForProvider } from "../models/catalog.js";
-import { activeProviderCatalog, featuredModels, getModelOrInfer, listModels, type ModelEntry } from "../models/registry.js";
+import { activeProviderCatalog, featuredModels, getModelOrInfer, getProviderCatalogStatus, listModels, type ModelEntry } from "../models/registry.js";
+import { dlCatalogStatusLine } from "../providers/dl-free-providers.js";
+import { DL_PROVIDER_ID } from "../providers/directionally-local.js";
 import { normalizeImageData } from "../util/image.js";
 import { expandVars } from "../import/mcp.js";
 import { getAppVersion } from "../util/version.js";
@@ -127,6 +129,8 @@ export function modelChoices(current: string): ModelEntry[] {
 }
 
 function configOptions(session: { model: string; mode: Mode }): SessionConfigOption[] {
+  const dlStatus = activeProviderCatalog() === DL_PROVIDER_ID ? getProviderCatalogStatus() : undefined;
+  const modelDescription = dlStatus && dlStatus.state !== "ok" ? dlCatalogStatusLine(dlStatus, process.env) : undefined;
   return [
     {
       id: "mode",
@@ -142,6 +146,7 @@ function configOptions(session: { model: string; mode: Mode }): SessionConfigOpt
       category: "model",
       type: "select",
       currentValue: session.model,
+      ...(modelDescription ? { description: modelDescription } : {}),
       options: modelChoices(session.model).map((m) => ({ value: m.id, name: m.name ?? m.id })),
     },
   ];

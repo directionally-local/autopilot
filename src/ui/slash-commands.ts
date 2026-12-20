@@ -49,7 +49,8 @@ import {
   getCostReport,
   getSessionGenerations,
 } from "../usage-tracker.js";
-import { listModels, getModelOrInfer, migrateLegacyModelId, vendorOf, isFreeModel, type ModelEntry } from "../models/registry.js";
+import { activeProviderCatalog, getProviderCatalogStatus, listModels, getModelOrInfer, migrateLegacyModelId, vendorOf, isFreeModel, type ModelEntry } from "../models/registry.js";
+import { dlCatalogStatusLine } from "../providers/dl-free-providers.js";
 import { modelProfileId } from "../models/profile.js";
 import { validateModelId } from "../agent/client.js";
 import { getShellCommand } from "../tools/bash.js";
@@ -733,6 +734,10 @@ const handleModel: Handler = (ctx, rest, arg) => {
           : `$${Number(m.pricing.inputPerMtok.toPrecision(4))}/$${Number(m.pricing.outputPerMtok.toPrecision(4))}`;
         lines.push(`    ${marker} ${m.id}  (${ctxStr} ctx, ${price} per Mtok)`);
       }
+    }
+    if (activeProviderCatalog() === DL_PROVIDER_ID) {
+      const st = getProviderCatalogStatus();
+      if (st && st.state !== "ok") lines.push(`  note: ${dlCatalogStatusLine(st)} · open /model to retry`);
     }
     setEvents((e) => [...e, { kind: "info", key: mkKey(), text: lines.join("\n") }]);
     return true;
