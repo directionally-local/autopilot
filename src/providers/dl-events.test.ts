@@ -173,7 +173,7 @@ describe("free-tier usage events", () => {
     assert.deepStrictEqual([end.props.toolCalls, end.props.exitReason, end.props.provider], [{ bash: 2, read: 1 }, "exit", "directionally-local"]);
   });
 
-  async function turn(auth: Record<string, unknown>, sessionId: string): Promise<void> {
+  async function turn(auth: Record<string, unknown>, sessionId: string, model = "deepseek/deepseek-v4.1-flash-1017"): Promise<void> {
     globalThis.fetch = (async () => sse("done")) as typeof fetch;
     const messages: ChatMessage[] = [
       { role: "system", content: "test" },
@@ -181,7 +181,7 @@ describe("free-tier usage events", () => {
     ];
     await runAgentTurn({
       ...auth,
-      model: "deepseek/deepseek-v4.1-flash-1017",
+      model,
       messages,
       tools: [],
       executor: { list: () => [], run: async () => ({ ok: true, content: "" }) } as unknown as ToolExecutor,
@@ -208,7 +208,8 @@ describe("free-tier usage events", () => {
 
   it("sends nothing for other providers", async () => {
     await turn({ openrouterApiKey: "sk-or-test" }, "s4");
-    await turn({ providerId: "deepseek", customEndpoint: { baseUrl: "https://api.deepseek.com", apiKey: "k", providerId: "deepseek" } }, "s5");
+    // A native DeepSeek id: a dl.new "vendor/model" id is refused on that provider (ENG-829).
+    await turn({ providerId: "deepseek", customEndpoint: { baseUrl: "https://api.deepseek.com", apiKey: "k", providerId: "deepseek" } }, "s5", "deepseek-v4-pro");
     assert.strictEqual(queuedDlEvents().length, 0);
     await flushDlEvents();
     assert.strictEqual(posts.length, 0);
