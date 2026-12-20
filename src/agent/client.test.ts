@@ -250,6 +250,26 @@ describe("runKimi: OpenRouter request", () => {
     assert.strictEqual(lastRequest, null);
   });
 
+  it("names a provider/model mismatch before sending, with nothing sent (ENG-829)", async () => {
+    const customEndpoint = { baseUrl: "https://api.openai.com/v1", apiKey: "sk-openai-test", providerId: "openai" as const };
+    await assert.rejects(
+      async () => {
+        for await (const _ of runKimi({ ...base, customEndpoint, model: "deepseek/deepseek-v4.1-flash-1017" })) {
+          /* drain */
+        }
+      },
+      (err: unknown) => {
+        assert.ok(err instanceof ApiError);
+        assert.match(err.message, /deepseek\/deepseek-v4\.1-flash-1017/);
+        assert.match(err.message, /dl\.new/);
+        assert.match(err.message, /OpenAI is the active provider/);
+        assert.match(err.message, /-m gpt-6\.1-sol/);
+        return true;
+      },
+    );
+    assert.strictEqual(lastRequest, null, "nothing is sent");
+  });
+
   it("throws a 401 ApiError pointing at /key set when no key is configured", async () => {
     await assert.rejects(
       async () => {
