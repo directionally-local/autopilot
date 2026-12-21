@@ -701,6 +701,38 @@ describe("free tier growth", () => {
       assert.deepStrictEqual(s.calls.map((c) => c.body), [JSON.stringify({ referral_code: "nope" }), "{}"]);
     });
 
+    const installId = "0123456789abcdef0123456789abcdef";
+
+    it("sends install_id with referral_code when both are set", async () => {
+      const s = fakeService();
+      await startDlDeviceFlow({ fetchImpl: s.fetchImpl, env: { ...env, DL_INSTALL_ID: installId }, referralCode: "octo42" });
+      assert.deepStrictEqual(s.calls.map((c) => c.body), [JSON.stringify({ referral_code: "octo42", install_id: installId })]);
+    });
+
+    it("sends only install_id when there is no referral", async () => {
+      const s = fakeService();
+      await startDlDeviceFlow({ fetchImpl: s.fetchImpl, env: { ...env, DL_INSTALL_ID: installId } });
+      assert.deepStrictEqual(s.calls.map((c) => c.body), [JSON.stringify({ install_id: installId })]);
+    });
+
+    it("ignores an invalid DL_INSTALL_ID", async () => {
+      const s = fakeService();
+      for (const bad of ["not-an-id", "0123456789ABCDEF0123456789ABCDEF", "0123456789abcdef", "0123456789abcdef0123456789abcdeg"]) {
+        await startDlDeviceFlow({ fetchImpl: s.fetchImpl, env: { ...env, DL_INSTALL_ID: bad } });
+      }
+      assert.deepStrictEqual(s.calls.map((c) => c.body), ["{}", "{}", "{}", "{}"]);
+    });
+
+    it("keeps install_id when retrying after a rejected referral", async () => {
+      const s = fakeService({ rejectReferral: true });
+      const code = await startDlDeviceFlow({ fetchImpl: s.fetchImpl, env: { ...env, DL_INSTALL_ID: installId }, referralCode: "nope" });
+      assert.strictEqual(code.userCode, "U-1");
+      assert.deepStrictEqual(s.calls.map((c) => c.body), [
+        JSON.stringify({ referral_code: "nope", install_id: installId }),
+        JSON.stringify({ install_id: installId }),
+      ]);
+    });
+
     it("takes --referral, then DL_REFERRAL, then the config's pending referral, and clears the config one once signed in", async () => {
       const sleep = async () => {};
       await mkdir(dirname(configPath()), { recursive: true });
