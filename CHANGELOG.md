@@ -1,5 +1,18 @@
 # Changelog
 
+## [3.41.0](https://github.com/directionally-local/autopilot/compare/v3.40.4...v3.41.0) (2026-12-21)
+
+
+### Features
+
+* **agent:** headless contract and edge-case self-test pass before finishing (ENG-956) ([#1387](https://github.com/directionally-local/autopilot/issues/1387)) ([e8eefd7](https://github.com/directionally-local/autopilot/commit/e8eefd7db8750c36f055a47d5406adcdd709ac13))
+
+
+### Bug Fixes
+
+* **providers:** send DL_INSTALL_ID as install_id on the dl device-code request (ENG-930) ([#1384](https://github.com/directionally-local/autopilot/issues/1384)) ([ebd95a0](https://github.com/directionally-local/autopilot/commit/ebd95a08ec641ef5d974c23fc5d0ba107ea6e710))
+* **tools:** mark jobs from earlier sessions so their results are never cited as verification (ENG-947) ([#1386](https://github.com/directionally-local/autopilot/issues/1386)) ([4657c40](https://github.com/directionally-local/autopilot/commit/4657c40fe6029eeb2e59fc2a902f0d5ccb8b5571))
+
 ## [3.40.4](https://github.com/directionally-local/autopilot/compare/v3.40.3...v3.40.4) (2026-12-21)
 
 
