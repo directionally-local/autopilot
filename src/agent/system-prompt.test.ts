@@ -228,6 +228,12 @@ describe("buildSystemPrompt", () => {
     assert.strictEqual(full, staticP + "\n\n" + sessionP);
   });
 
+  it("includes the contract and edge-case pass only in headless mode", () => {
+    const headless = buildSystemPrompt({ cwd: "/tmp", tools: DUMMY_TOOLS, model: "m", mode: "edit", headless: true });
+    assert.match(headless, /## Contract and edge-case pass/);
+    const interactive = buildSystemPrompt({ cwd: "/tmp", tools: DUMMY_TOOLS, model: "m", mode: "edit" });
+    assert.doesNotMatch(interactive, /## Contract and edge-case pass/);
+  });
 });
 
 describe("model identity names the provider", () => {

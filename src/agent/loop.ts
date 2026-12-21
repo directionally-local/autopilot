@@ -43,7 +43,7 @@ import { withTurnDirective } from "./turn-directive.js";
 import { buildPlanReminder, withPlanReminder } from "./plan-reminder.js";
 import { classifyVerification } from "../trace/verification.js";
 import { CONTINUE_NUDGE, INCOMPLETE_THRESHOLD, prCiNudge, shouldCheckCompletion, toolsUsedSince, type CompletionCheck } from "./completion-check.js";
-import { completionGateNotice, recordBashResult, runningSessionJobs, type CompletionGateState } from "./completion-gate.js";
+import { completionGateNotice, headlessContractNotice, recordBashResult, recordHeadlessToolCall, runningSessionJobs, type CompletionGateState, type HeadlessContractState } from "./completion-gate.js";
 import type { Mode } from "../mode.js";
 import { createNoopRecorder, makeTurnId } from "../trace/recorder.js";
 import { beginGitDelta } from "../trace/git-delta.js";
@@ -960,6 +960,8 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
   // must be resolved (or stated plainly) before the final answer, once a turn.
   let completionGateNudged = false;
   const completionGateState: CompletionGateState = {};
+  const headlessContractState: HeadlessContractState = { filesEdited: false };
+  let headlessContractNudged = false;
   /** Consecutive sleep/poll steps this turn (see SLEEP_POLL_THRESHOLD). */
   let sleepPollStreak = 0;
   /** Automatic continuations after a length-truncated, tool-free reply. */
@@ -1668,6 +1670,15 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
           continue;
         }
       }
+      if (opts.headless && !headlessContractNudged) {
+        const contractNotice = headlessContractNotice(headlessContractState);
+        if (contractNotice) {
+          headlessContractNudged = true;
+          logger.info("turn:headless_contract_nudge", { sessionId: opts.sessionId });
+          opts.messages.push({ role: "system", content: contractNotice });
+          continue;
+        }
+      }
       // A PR opened this turn is not finished until its CI is verified. This
       // is deterministic (no model call) so a slow CI run cannot be skipped.
       if (prCiNudges < 1) {
@@ -2206,6 +2217,9 @@ async function runAgentTurnInner(opts: AgentTurnOpts, tr: TurnTrace): Promise<vo
       if (tc.function.name === "bash") {
         const gateCommand = parseArgsObject(tc.function.arguments).command;
         recordBashResult(completionGateState, typeof gateCommand === "string" ? gateCommand : undefined, result.meta);
+      }
+      if (opts.headless && result.ok !== false) {
+        recordHeadlessToolCall(headlessContractState, tc.function.name, parseArgsObject(tc.function.arguments));
       }
       // One result per call: a late result after an interrupt replaces the
       // "(stopped)" placeholder instead of becoming a second result.

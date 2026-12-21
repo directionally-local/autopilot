@@ -47,7 +47,9 @@ export interface SystemPromptOpts {
 
 /** Print mode only: no one is there to answer. */
 export const HEADLESS_PROMPT_SECTION =
-  "## Headless run\n\nNo one can answer questions in this run; don't ask for permission or confirmation. If an action is denied, choose another way or finish and report what's left.";
+  "## Headless run\n\nNo one can answer questions in this run; don't ask for permission or confirmation. If an action is denied, choose another way or finish and report what's left.\n\n" +
+  "## Contract and edge-case pass\n\n" +
+  "Before your final answer on any task that writes or changes code: re-read the user's instructions and the stub you edited and state the exact input/output shapes (types, ordering, formatting, trailing newlines) and every example, flag, rule and boundary the instructions mention. Write a small self-test covering each example, flag and rule plus edge cases (empty inputs, duplicates, multi-character tokens such as a \"10\" card, exact output formatting) and run it. Fix any mismatch and re-run until every check passes. Run the repository's own test command too when it has one. Name the self-test command and its result in your final answer, and never claim success without a passing test run after your last edit.";
 
 const CONTEXT_FILENAMES = ["AGENTS.md", "KIMI.md", "KIMIFLARE.md", "AGENT.md"];
 const MAX_CONTEXT_BYTES = 20 * 1024;
