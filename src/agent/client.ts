@@ -17,7 +17,8 @@ import {
   type LlmDumpResponse,
 } from "../util/llm-dump.js";
 import { getModelOrInfer, vendorOf } from "../models/registry.js";
-import { getPreset, keyHeaders, type ProviderCompat, type ProviderPreset } from "../providers/presets.js";
+import { getPreset, keyHeaders, type ProviderCompat, type ProviderPreset, type ProviderId } from "../providers/presets.js";
+import { modelProviderMismatch, modelProviderMismatchMessage } from "../providers/model-fit.js";
 import { ANTHROPIC_VERSION, anthropicHeaders, parseAnthropicStream, toAnthropicRequest } from "./protocols/anthropic.js";
 import { copilotRequestHeaders } from "../providers/copilot.js";
 import { chatgptAccessToken, chatgptSessionHeaders, NON_RETRYABLE_SHARING_CODES } from "../providers/chatgpt.js";
@@ -153,9 +154,13 @@ export async function* runKimi(opts: RunKimiOpts): AsyncGenerator<ModelEvent, vo
   const hasTools = !!opts.tools && opts.tools.length > 0;
   let maxTokens = opts.maxCompletionTokens ?? 16384;
   // Request-shape quirks of the provider this request goes to (presets.ts).
-  const preset = getPreset(
-    customEndpoint ? (customEndpoint.providerId ?? "custom") : requesty ? "requesty" : "openrouter",
-  );
+  const providerId: ProviderId = customEndpoint ? (customEndpoint.providerId ?? "custom") : requesty ? "requesty" : "openrouter";
+  const preset = getPreset(providerId);
+  // ENG-829: a model id from another provider (e.g. a dl.new "vendor/model" id while an
+  // inherited AUTOPILOT_PROVIDER=openai selects OpenAI) would fail at the provider with a bare
+  // "Invalid model ID"; name the mismatch and the fix before any request is sent.
+  const mismatch = modelProviderMismatch(providerId, opts.model);
+  if (mismatch) throw new ApiError(modelProviderMismatchMessage(mismatch, opts.model), undefined, 400);
   // A local server (vLLM, LM Studio, Ollama, custom) rejects prompt + max_tokens
   // beyond the context it was started with: ask it once for that context, keep
   // the reply to at most half of it (less when the prompt leaves less room),
