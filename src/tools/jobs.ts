@@ -79,8 +79,14 @@ function withJobs<T>(ctx: ToolContext, run: (jobs: JobManager) => T): T {
   }
 }
 
-function renderRecord(record: ReturnType<JobManager["list"]>[number]): string {
-  return [
+/** True when the job was started in an earlier run than the current tool context. */
+function isEarlierRunJob(record: Pick<JobRecord, "sessionId">, ctx: ToolContext): boolean {
+  if (!ctx.sessionId) return false;
+  return record.sessionId !== ctx.sessionId;
+}
+
+function renderRecord(record: ReturnType<JobManager["list"]>[number], ctx?: ToolContext): string {
+  const lines = [
     `Job ${record.id}: ${record.status}`,
     `Command: ${record.command}`,
     `Working directory: ${record.cwd}`,
@@ -88,7 +94,9 @@ function renderRecord(record: ReturnType<JobManager["list"]>[number]): string {
     `PID/PGID: ${record.pid ?? "unknown"}/${record.pgid ?? "unknown"}`,
     record.exitCode === null ? "Exit code: not available" : `Exit code: ${record.exitCode}`,
     `Logs: stdout=${record.stdoutPath} stderr=${record.stderrPath}`,
-  ].join("\n");
+  ];
+  if (ctx && isEarlierRunJob(record, ctx)) lines.push("Session: earlier run (not this session)");
+  return lines.join("\n");
 }
 
 export const jobStartTool: ToolSpec<StartArgs> = {
@@ -125,7 +133,7 @@ export const jobStartTool: ToolSpec<StartArgs> = {
 
 export const jobStatusTool: ToolSpec<StatusArgs> = {
   name: "job_status",
-  description: "Get the durable status of one background job, or list recent jobs in this working directory. This is a snapshot, not a wait: to block until a job finishes, call job_wait instead of polling job_status. Startup reconciliation uses wrapper exit files and PID plus process start-time checks; an ambiguous job is reported as unknown and never relaunched.",
+  description: "Get the durable status of one background job, or list recent jobs in this working directory. The list includes jobs from earlier sessions, which are marked and do not verify changes made in this session. This is a snapshot, not a wait: to block until a job finishes, call job_wait instead of polling job_status. Startup reconciliation uses wrapper exit files and PID plus process start-time checks; an ambiguous job is reported as unknown and never relaunched.",
   parameters: {
     type: "object",
     properties: {
@@ -140,10 +148,13 @@ export const jobStatusTool: ToolSpec<StatusArgs> = {
     return withJobs(ctx, (jobs) => {
       if (args.job_id) {
         const record = jobs.get(args.job_id);
-        return record ? renderRecord(record) : `Job not found: ${args.job_id}`;
+        return record ? renderRecord(record, ctx) : `Job not found: ${args.job_id}`;
       }
       const records = jobs.list({ cwd: ctx.cwd, limit: args.limit });
-      return records.length ? records.map(renderRecord).join("\n\n") : "No managed jobs found for this working directory.";
+      if (!records.length) return "No managed jobs found for this working directory.";
+      const listing = records.map((record) => renderRecord(record, ctx)).join("\n\n");
+      if (!records.some((record) => isEarlierRunJob(record, ctx))) return listing;
+      return `${listing}\n\nJobs marked "earlier run" were started before this session. Their results do not verify code changed in this run — run the tests again and cite the fresh job.`;
     });
   },
 };
@@ -233,7 +244,10 @@ export const jobWaitTool: ToolSpec<WaitArgs> = {
       if (!record) return `Job not found: ${args.job_id}. job_status lists recent jobs.`;
       const startedAt = Date.now();
       if (!isActiveJobStatus(record.status)) {
-        return `${describeFinishedJob(record)} — already finished, no wait needed.\n${jobOutputTail(jobs, record.id)}`;
+        const finished = `${describeFinishedJob(record)} — already finished, no wait needed.\n${jobOutputTail(jobs, record.id)}`;
+        return isEarlierRunJob(record, ctx)
+          ? `${finished}\n\nNote: job ${record.id} was started in an earlier run, not this session; its result does not verify changes made in this run.`
+          : finished;
       }
       ctx.onProgress?.(`Waiting for job ${record.id} (up to ${formatDuration(timeoutMs)})…`);
       let lastProgressAt = startedAt;
@@ -259,7 +273,10 @@ export const jobWaitTool: ToolSpec<WaitArgs> = {
           ctx.onProgress?.(`Still waiting for job ${record.id} (${formatDuration(Date.now() - startedAt)} elapsed, ${record.status})…`);
         }
       }
-      return `${describeFinishedJob(record)}\n${jobOutputTail(jobs, record.id)}`;
+      const finished = `${describeFinishedJob(record)}\n${jobOutputTail(jobs, record.id)}`;
+      return isEarlierRunJob(record, ctx)
+        ? `${finished}\n\nNote: job ${record.id} was started in an earlier run, not this session; its result does not verify changes made in this run.`
+        : finished;
     } finally {
       jobs.close();
     }

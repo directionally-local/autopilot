@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { JobManager } from "../jobs/manager.js";
 import type { ToolContext } from "./registry.js";
-import { jobStartTool, jobWaitTool, jobCancelTool } from "./jobs.js";
+import { jobStartTool, jobStatusTool, jobWaitTool, jobCancelTool } from "./jobs.js";
 
 const ACTIVE_JOB_STATUSES = new Set(["starting", "running", "cancelling"]);
 
@@ -47,7 +47,63 @@ describe("job_start", () => {
   });
 });
 
+describe("job_status", () => {
+  it("marks jobs from an earlier session in the list and single-job output", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "autopilot-job-status-"));
+    const jobsDbPath = join(dir, "jobs.db");
+    try {
+      const olderCtx = { cwd: dir, jobsDbPath, sessionId: "older-session" } as unknown as ToolContext;
+      const id = await startJob(olderCtx, "true");
+      const newCtx = { cwd: dir, jobsDbPath, sessionId: "new-session" } as unknown as ToolContext;
+      const list = String(await jobStatusTool.run({}, newCtx));
+      assert.match(list, /Session: earlier run \(not this session\)/);
+      assert.match(list, /Jobs marked "earlier run" were started before this session\. Their results do not verify code changed in this run — run the tests again and cite the fresh job\./);
+      const single = String(await jobStatusTool.run({ job_id: id }, newCtx));
+      assert.match(single, /Session: earlier run \(not this session\)/);
+      assert.doesNotMatch(single, /Jobs marked "earlier run"/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not mark jobs from the same session", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "autopilot-job-status-"));
+    const jobsDbPath = join(dir, "jobs.db");
+    try {
+      const ctx = { cwd: dir, jobsDbPath, sessionId: "same-session" } as unknown as ToolContext;
+      const id = await startJob(ctx, "true");
+      const list = String(await jobStatusTool.run({}, ctx));
+      assert.doesNotMatch(list, /Session: earlier run/);
+      assert.doesNotMatch(list, /Jobs marked "earlier run"/);
+      const single = String(await jobStatusTool.run({ job_id: id }, ctx));
+      assert.doesNotMatch(single, /Session: earlier run/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("job_wait", () => {
+  it("notes that a job from an earlier session does not verify this run", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "autopilot-job-wait-"));
+    const jobsDbPath = join(dir, "jobs.db");
+    try {
+      const olderCtx = { cwd: dir, jobsDbPath, sessionId: "older-session" } as unknown as ToolContext;
+      const id = await startJob(olderCtx, "true");
+      const jobs = new JobManager(jobsDbPath);
+      try {
+        await waitUntilFinished(jobs, id);
+      } finally {
+        jobs.close();
+      }
+      const newCtx = { cwd: dir, jobsDbPath, sessionId: "new-session" } as unknown as ToolContext;
+      const output = String(await jobWaitTool.run({ job_id: id }, newCtx));
+      assert.match(output, new RegExp(`Note: job ${id} was started in an earlier run, not this session; its result does not verify changes made in this run\\.`));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("returns immediately for a job that already finished", async () => {
     const dir = mkdtempSync(join(tmpdir(), "autopilot-job-wait-"));
     const jobsDbPath = join(dir, "jobs.db");
