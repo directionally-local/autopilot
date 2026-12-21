@@ -278,7 +278,11 @@ export function dlServedModelEntry(m: DlServedModel, list: DlProviders | null = 
 
 /** The endpoint+credential identity of a dl catalog load: endpoint, provider and a token fingerprint. */
 export function dlCatalogIdentity(token: string, env: NodeJS.ProcessEnv = process.env): string {
-  const fingerprint = createHash("sha256").update(token.trim()).digest("hex").slice(0, 16);
+  const trimmed = token.trim();
+  // dl_ak_ keys rotate every 15 min for the same account, so the identity follows the account, not the rotating secret.
+  const account = /^dl_ak_([0-9a-z]{1,11})_/.exec(trimmed)?.[1];
+  const material = account ? `dl_ak_${account}` : trimmed;
+  const fingerprint = createHash("sha256").update(material).digest("hex").slice(0, 16);
   return `${DL_PROVIDER_ID}|${dlOrigin(env, token)}|${fingerprint}`;
 }
 

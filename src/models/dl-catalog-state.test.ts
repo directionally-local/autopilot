@@ -254,4 +254,36 @@ describe("dl catalog state: ensureProviderCatalog keeps or replaces the list exp
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("13. a rotated dl_ak_ key for the same account keeps the list; another account never reuses it", async () => {
+    const AK1 = `dl_ak_abc_aaaaaaaaaaaa_${"A".repeat(43)}`;
+    const AK2 = `dl_ak_abc_bbbbbbbbbbbb_${"B".repeat(43)}`;
+    const AK3 = `dl_ak_def_cccccccccccc_${"C".repeat(43)}`;
+    const four = [DEEPSEEK, "moonshotai/kimi-k3.1-pro", "gpt-6.1-sol", "gpt-6-astra"];
+    await load(AK1, mockFetch(() => () => json(modelsBody(four))));
+    const first = getProviderCatalogStatus();
+    assert.equal(first?.state, "ok");
+    assert.deepEqual(ids(), four);
+    const firstAt = first && "fetchedAt" in first ? first.fetchedAt : -1;
+
+    await load(AK2, mockFetch(() => () => json({ error: { code: "overloaded" } }, 503)));
+    const stale = getProviderCatalogStatus();
+    assert.equal(stale?.state, "stale");
+    assert.deepEqual(ids(), four);
+    assert.equal(stale && "fetchedAt" in stale ? stale.fetchedAt : -1, firstAt);
+
+    await load(
+      AK3,
+      mockFetch(() => () => {
+        throw new Error("offline");
+      }),
+    );
+    assert.equal(getProviderCatalogStatus()?.state, "unavailable");
+    assert.deepEqual(ids(), [DEEPSEEK]);
+
+    const two = [DEEPSEEK, "gpt-6-luna"];
+    await load(AK3, mockFetch(() => () => json(modelsBody(two))));
+    assert.equal(getProviderCatalogStatus()?.state, "ok");
+    assert.deepEqual(ids(), two);
+  });
 });

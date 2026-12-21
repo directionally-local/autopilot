@@ -364,6 +364,26 @@ describe("free models this Autopilot doesn't know yet", () => {
     const status = { state: "auth", providerId: "directionally-local", problem: { kind: "auth", status: 401, code: "invalid_token", message: "dl answered HTTP 401" } } as const;
     assert.ok(!JSON.stringify(status).includes(KEY));
   });
+
+  it("dlCatalogIdentity follows the dl_ak_ account, not the rotating id and secret", () => {
+    const AK1 = `dl_ak_abc_aaaaaaaaaaaa_${"A".repeat(43)}`;
+    const AK2 = `dl_ak_abc_bbbbbbbbbbbb_${"B".repeat(43)}`;
+    const AK3 = `dl_ak_def_cccccccccccc_${"C".repeat(43)}`;
+    const SK1 = `dl_sk_${"A".repeat(43)}`;
+    const SK2 = `dl_sk_${"B".repeat(43)}`;
+    const id1 = dlCatalogIdentity(AK1, env);
+    assert.equal(id1, dlCatalogIdentity(AK2, env), "same account, rotated id and secret");
+    assert.notEqual(id1, dlCatalogIdentity(AK3, env), "another account");
+    assert.notEqual(dlCatalogIdentity(SK1, env), dlCatalogIdentity(SK2, env), "user keys stay distinct");
+    for (const [id, key] of [
+      [id1, AK1],
+      [dlCatalogIdentity(AK3, env), AK3],
+      [dlCatalogIdentity(SK1, env), SK1],
+    ] as const) {
+      assert.ok(!id.includes(key));
+      for (const secret of ["A".repeat(43), "B".repeat(43), "C".repeat(43)]) assert.ok(!id.includes(secret));
+    }
+  });
 });
 
 describe("402 provider_limit: switch to the alternative and resend once", () => {
