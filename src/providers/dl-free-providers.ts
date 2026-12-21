@@ -10,11 +10,12 @@
  * shown: the screens name the model and its measured speed only.
  */
 
+import { createHash } from "node:crypto";
 import { getUserAgent } from "../util/version.js";
 import { DL_FREE_DEFAULT_MODEL, dlOrigin, isDlApiKey } from "./dl-endpoint.js";
 import { gatedFetch, type HostResolver, type PrivateHttpWarningTracker } from "./resolve.js";
-import { DL_DEEPSEEK_MODEL, DL_FREE_MODELS, DL_PROVIDER_ID, dlFreeModelEntries, dlFreeModelEntry, type DlMe } from "./directionally-local.js";
-import { getModel, type ModelEntry } from "../models/registry.js";
+import { DL_DEEPSEEK_MODEL, DL_FREE_MODELS, DL_PROVIDER_ID, describeDlError, dlFreeModelEntries, dlFreeModelEntry, dlSignInExpiredLine, type DlMe } from "./directionally-local.js";
+import { getModel, type ModelEntry, type ProviderCatalogProblem, type ProviderCatalogStatus } from "../models/registry.js";
 
 export type DlModelAccess = "free" | "trusted" | "opt-in" | "pro";
 export type DlModelStatus = "on" | "paused" | "out_of_credit";
@@ -178,15 +179,19 @@ export interface DlServedModel {
 
 const posInt = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.floor(v) : undefined);
 
+/** The result of reading GET /v1/models: the served list, or why it couldn't be read. */
+export type DlServedModelsResult = { ok: true; models: DlServedModel[] } | { ok: false; problem: ProviderCatalogProblem };
+
 /**
  * GET /v1/models with the person's token: the models the free tier serves this
- * person, with name and limits when it says. Undefined when it can't be read in
- * time (the caller then goes by /v1/providers and /v1/me alone).
+ * person, with name and limits when it says. Never throws: a failure says why
+ * (auth, network, http, malformed) so the caller can keep the last known list
+ * or tell the person what happened.
  */
-export async function fetchDlServedModels(
+export async function readDlServedModels(
   token: string,
   opts: { fetchImpl?: typeof fetch; env?: NodeJS.ProcessEnv; timeoutMs?: number; resolver?: HostResolver; warnings?: PrivateHttpWarningTracker } = {},
-): Promise<DlServedModel[] | undefined> {
+): Promise<DlServedModelsResult> {
   try {
     // The served-model list carries the person's token: the same gated helper
     // as the chat path refuses a public http address before the request.
@@ -198,9 +203,19 @@ export async function fetchDlServedModels(
       },
       { hasKey: true, ...(opts.warnings ? { warnings: opts.warnings } : {}), ...(opts.resolver ? { resolver: opts.resolver } : {}), ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}) },
     );
-    if (!res.ok) return undefined;
+    if (!res.ok) {
+      const body = (await res.json().catch(() => null)) as unknown;
+      const code = isRec(body) && isRec(body.error) && typeof body.error.code === "string" ? body.error.code : undefined;
+      const message = `dl answered HTTP ${res.status}`;
+      if (res.status === 401 || res.status === 403) {
+        return { ok: false, problem: { kind: "auth", status: res.status, ...(code ? { code } : {}), message } };
+      }
+      return { ok: false, problem: { kind: "unavailable", reason: "http", status: res.status, message } };
+    }
     const body = (await res.json().catch(() => null)) as unknown;
-    if (!isRec(body) || !Array.isArray(body.data)) return undefined;
+    if (!isRec(body) || !Array.isArray(body.data)) {
+      return { ok: false, problem: { kind: "unavailable", reason: "malformed", message: "dl returned an unexpected model list" } };
+    }
     const out: DlServedModel[] = [];
     for (const m of body.data) {
       if (!isRec(m) || !str(m.id)) continue;
@@ -209,10 +224,27 @@ export async function fetchDlServedModels(
       const maxOutputTokens = posInt(m.max_output_tokens ?? m.maxOutputTokens);
       out.push({ id: str(m.id), ...(name ? { name } : {}), ...(contextWindow ? { contextWindow } : {}), ...(maxOutputTokens ? { maxOutputTokens } : {}) });
     }
-    return out.length > 0 ? out : undefined;
-  } catch {
-    return undefined;
+    if (body.data.length > 0 && out.length === 0) {
+      return { ok: false, problem: { kind: "unavailable", reason: "malformed", message: "dl returned an unexpected model list" } };
+    }
+    return { ok: true, models: out };
+  } catch (err) {
+    const message = err instanceof Error && err.message ? err.message : "couldn't reach dl";
+    return { ok: false, problem: { kind: "unavailable", reason: "network", message } };
   }
+}
+
+/**
+ * GET /v1/models with the person's token: the models the free tier serves this
+ * person, with name and limits when it says. Undefined when it can't be read in
+ * time (the caller then goes by /v1/providers and /v1/me alone).
+ */
+export async function fetchDlServedModels(
+  token: string,
+  opts: { fetchImpl?: typeof fetch; env?: NodeJS.ProcessEnv; timeoutMs?: number; resolver?: HostResolver; warnings?: PrivateHttpWarningTracker } = {},
+): Promise<DlServedModel[] | undefined> {
+  const r = await readDlServedModels(token, opts);
+  return r.ok && r.models.length > 0 ? r.models : undefined;
 }
 
 /** GET /v1/models as a set of ids (see fetchDlServedModels). */
@@ -244,6 +276,25 @@ export function dlServedModelEntry(m: DlServedModel, list: DlProviders | null = 
   };
 }
 
+/** The endpoint+credential identity of a dl catalog load: endpoint, provider and a token fingerprint. */
+export function dlCatalogIdentity(token: string, env: NodeJS.ProcessEnv = process.env): string {
+  const trimmed = token.trim();
+  // dl_ak_ keys rotate every 15 min for the same account, so the identity follows the account, not the rotating secret.
+  const account = /^dl_ak_([0-9a-z]{1,11})_/.exec(trimmed)?.[1];
+  const material = account ? `dl_ak_${account}` : trimmed;
+  const fingerprint = createHash("sha256").update(material).digest("hex").slice(0, 16);
+  return `${DL_PROVIDER_ID}|${dlOrigin(env, token)}|${fingerprint}`;
+}
+
+/** What loadDlCatalog read: the catalog to register, its identity, and the /v1/models result. */
+export interface DlCatalogLoad {
+  /** Authoritative list when result.ok, else the built-in baseline. */
+  models: ModelEntry[];
+  /** Endpoint+credential identity; null when there is no token. */
+  identity: string | null;
+  result: DlServedModelsResult;
+}
+
 /**
  * The free tier's catalog for /model and the session: the built-in models, plus every
  * model /v1/models serves this person that this Autopilot doesn't know yet, so models
@@ -253,38 +304,80 @@ export function dlServedModelEntry(m: DlServedModel, list: DlProviders | null = 
 export async function loadDlCatalog(
   token: string | undefined,
   o: { fetchImpl?: typeof fetch; env?: NodeJS.ProcessEnv; resolver?: HostResolver; warnings?: PrivateHttpWarningTracker } = {},
-): Promise<ModelEntry[]> {
+): Promise<DlCatalogLoad> {
   const builtIn = dlFreeModelEntries();
-  if (!token) return builtIn;
+  if (!token) return { models: builtIn, identity: null, result: { ok: true, models: [] } };
   const call = {
     ...(o.fetchImpl ? { fetchImpl: o.fetchImpl } : {}),
     ...(o.env ? { env: o.env } : {}),
     ...(o.resolver ? { resolver: o.resolver } : {}),
     ...(o.warnings ? { warnings: o.warnings } : {}),
   };
-  const [served, list] = await Promise.all([fetchDlServedModels(token, call), fetchDlProviders(call)]);
-  if (isDlApiKey(token)) return dlPlanCatalog(served, list);
+  const [servedResult, list] = await Promise.all([readDlServedModels(token, call), fetchDlProviders(call)]);
+  const identity = dlCatalogIdentity(token, o.env);
+  if (isDlApiKey(token)) {
+    const baseline = dlPlanCatalog([], list);
+    const models = servedResult.ok ? dlPlanCatalog(servedResult.models, list) : baseline;
+    return { models, identity, result: servedResult };
+  }
+  const baseline = builtIn;
+  if (!servedResult.ok) return { models: baseline, identity, result: servedResult };
   const known = new Set(builtIn.map((m) => m.id));
-  const extra = (served ?? []).filter((m) => !known.has(m.id)).map((m) => dlServedModelEntry(m, list));
+  const extra = servedResult.models.filter((m) => !known.has(m.id)).map((m) => dlServedModelEntry(m, list));
   // dl Pro perks /v1/models doesn't serve this person (a free account): listed so /model can show
   // them as "Pro" rows that are off (camouflage-view modelOptions, dlProModelRow).
   const listedIds = new Set([...known, ...extra.map((m) => m.id)]);
   const pro = lockedDlProModels(list, null)
     .filter((m) => !listedIds.has(m.id))
     .map((m) => ({ ...dlServedModelEntry({ id: m.id, name: m.name }, list), name: `${m.name} (Pro)` }));
-  return [...builtIn, ...extra, ...pro];
+  return { models: [...builtIn, ...extra, ...pro], identity, result: servedResult };
 }
 
 /**
  * A dl key's catalog: exactly the models dl's plan serves this person (/v1/models: DeepSeek V4.1
  * Flash, Kimi K3.1 when the plan has it, GPT-6.1 Sol when the service serves it), DeepSeek first
- * and always there. Names without " (free)": a paid plan's models aren't free.
+ * and always there. An empty list means only the built-in default; never passed undefined.
+ * Names without " (free)": a paid plan's models aren't free.
  */
-export function dlPlanCatalog(served: DlServedModel[] | undefined, list: DlProviders | null = cachedDlProviders()): ModelEntry[] {
+export function dlPlanCatalog(served: DlServedModel[], list: DlProviders | null = cachedDlProviders()): ModelEntry[] {
   const plain = (m: ModelEntry): ModelEntry => ({ ...m, name: (m.name ?? m.id).replace(/ \(free\)$/, "") });
   const entry = (m: DlServedModel) => plain(DL_FREE_MODELS.some((b) => b.id === m.id) ? dlFreeModelEntry(m.id) : dlServedModelEntry(m, list));
   const deepseek = plain(dlFreeModelEntry(DL_FREE_DEFAULT_MODEL));
-  return [deepseek, ...(served ?? []).filter((m) => m.id !== DL_FREE_DEFAULT_MODEL).map(entry)];
+  return [deepseek, ...served.filter((m) => m.id !== DL_FREE_DEFAULT_MODEL).map(entry)];
+}
+
+/** The one line shown when the dl catalog is not ok: why, and what the picker is showing. */
+export function dlCatalogStatusLine(status: ProviderCatalogStatus, env: NodeJS.ProcessEnv = process.env, opts: { timeZone?: string } = {}): string {
+  if (status.state === "ok") return "";
+  if (status.state === "auth") {
+    const p = status.problem;
+    const known = p.kind === "auth" && p.code ? describeDlError(p.code, { env, where: "session" }) : undefined;
+    const line = known ?? dlSignInExpiredLine(env);
+    return `Your model list is unavailable: ${line}`;
+  }
+  const p = status.problem;
+  const why =
+    p.kind === "unavailable"
+      ? p.reason === "network"
+        ? "couldn't reach dl"
+        : p.reason === "http"
+          ? p.status
+            ? `dl returned HTTP ${p.status}`
+            : "dl returned an error"
+          : "dl returned an unexpected answer"
+      : p.message;
+  if (status.state === "unavailable") return `Couldn't read your model list from dl (${why}); showing only the built-in models`;
+  let line = `Couldn't refresh your model list from dl (${why}); showing the last known list`;
+  if (Number.isFinite(status.fetchedAt)) {
+    const time = new Date(status.fetchedAt).toLocaleTimeString("en-GB", {
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+      ...(opts.timeZone ? { timeZone: opts.timeZone } : {}),
+    });
+    line += ` from ${time}`;
+  }
+  return line;
 }
 
 /** A free model this person can pick, with who serves it and how fast it measured. */

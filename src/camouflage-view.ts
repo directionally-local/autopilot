@@ -31,7 +31,7 @@ import { onShutdown } from "./util/exit.js";
 import { warnIfNoTerminalSize } from "./util/terminal-size.js";
 import { getPreset, type ProviderId } from "./providers/presets.js";
 import { DL_STATUS_OPEN, dlFreeStatus, dlPausedLine, type DlFreeStatus } from "./providers/dl-status.js";
-import { cachedDlProviders, DL_FALLBACK_PROVIDERS, dlFreeModelOption, dlLockedProOption, dlModelProviderLine, dlProModelRow, fetchDlProviders, loadUsableDlModels, lockedDlProModels, type DlUsableModel } from "./providers/dl-free-providers.js";
+import { cachedDlProviders, DL_FALLBACK_PROVIDERS, dlCatalogStatusLine, dlFreeModelOption, dlLockedProOption, dlModelProviderLine, dlProModelRow, fetchDlProviders, loadUsableDlModels, lockedDlProModels, type DlUsableModel } from "./providers/dl-free-providers.js";
 import { DL_FREE_MODEL, DL_PROVIDER_ID, DlError, dlAccessToken, dlAuthPrompt, dlCheckout, dlGpt6Paused, dlModelAllowanceLine, dlStartLine, dlSignedInAgentsLine, dlSignedInInviteLine, dlSignedInLine, fetchDlMe, isDlAuthError, isDlGpt6Model, lastKnownDlMe, type DlMe } from "./providers/directionally-local.js";
 import { runDlScreen, type DlScreen, type DlScreenDeps } from "./providers/dl-growth.js";
 import { getAppVersion } from "./util/version.js";
@@ -80,7 +80,7 @@ import {
   type KeySource,
 } from "./providers/connect.js";
 import { OPENROUTER_KEYS_URL } from "./models/openrouter.js";
-import { activeProviderCatalog, featuredModels, listModels, type ModelEntry } from "./models/registry.js";
+import { activeProviderCatalog, featuredModels, getProviderCatalogStatus, listModels, type ModelEntry, type ProviderCatalogStatus } from "./models/registry.js";
 import { formatContext, formatModelPrice } from "./ui/model-format.js";
 import { CATEGORIES, SINGLE_COMMANDS } from "./ui/help-catalog.js";
 import { launchedByDl } from "./util/env.js";
@@ -548,7 +548,15 @@ export async function runCamouflageView(input: CamouflageViewOpts | CamouflageSe
       const use = await Promise.race([view.teamUse(), beforeApp.then(() => "terminal" as const)]);
       if (use === "chat-up") chatUp = true;
       else if (use === "agent") otherAgent = true;
-      else await Promise.race([opts.runApp(view, cfg), beforeApp]);
+      else {
+        if (activeProviderCatalog() === DL_PROVIDER_ID) {
+          const st = getProviderCatalogStatus();
+          if (st && st.state !== "ok") {
+            cam.send("RuntimeError", { message: `${dlCatalogStatusLine(st)} · open /model to retry`, severity: st.state === "auth" ? "error" : "warn" });
+          }
+        }
+        await Promise.race([opts.runApp(view, cfg), beforeApp]);
+      }
     }
   } finally {
     unregisterShutdown();
@@ -1333,14 +1341,26 @@ export class View implements AppBridge {
     switch (modal) {
       case "model":
         return want("model", async () => {
-          const models = s.modelChoices ?? pickableModels();
+          if (!s.modelChoices && activeProviderCatalog() === DL_PROVIDER_ID) {
+            const st = getProviderCatalogStatus();
+            if (st && st.state !== "ok") {
+              const cfg = await loadConfig().catch(() => null);
+              if (cfg) {
+                const [{ ensureCatalogForProvider }, { llmAuthFromConfig }] = await Promise.all([
+                  import("./models/catalog.js"),
+                  import("./agent/llm-auth.js"),
+                ]);
+                await ensureCatalogForProvider(llmAuthFromConfig(cfg)).catch(() => {});
+              }
+            }
+          }
           // On the free tier, provider and speed per model: cached for 10 minutes, at most 2 s to read.
           if (activeProviderCatalog() === DL_PROVIDER_ID) await fetchDlProviders();
+          const models = s.modelChoices ?? pickableModels();
           // On the free tier the list is its one model: say how to get others, so search isn't a dead end.
           const freeOnly = models.length === 1 && models[0]!.id === DL_FREE_MODEL;
-          const subtitle = freeOnly
-            ? "The free tier has this one model. For any other, use your own key: /provider"
-            : "Context · price per Mtok (input / output / cached) · type to search all models";
+          const stAfter = !s.modelChoices && activeProviderCatalog() === DL_PROVIDER_ID ? getProviderCatalogStatus() : undefined;
+          const subtitle = modelPickerSubtitle({ freeOnly, catalog: stAfter });
           const options = modelOptions(models, s.model);
           const r = await this.select("Select a model", options, s.model, subtitle);
           // A row that is off (a dl Pro perk on a free account, GPT-6 on Starter) is never picked.
@@ -3138,6 +3158,16 @@ export function helpOptions(custom: { name: string; description?: string }[], en
 /** The Ink model picker's set: tool-capable models, no `:batch` variants. */
 function pickableModels(): ModelEntry[] {
   return listModels().filter((m) => m.supports.tools && !m.id.endsWith(":batch"));
+}
+
+/** The model picker's subtitle: the dl catalog problem when there is one, else the usual hint. */
+export function modelPickerSubtitle(o: { freeOnly: boolean; catalog?: ProviderCatalogStatus | undefined; env?: NodeJS.ProcessEnv }): string {
+  if (o.catalog && o.catalog.state !== "ok") {
+    return `${dlCatalogStatusLine(o.catalog, o.env)} · reopening /model retries`;
+  }
+  return o.freeOnly
+    ? "The free tier has this one model. For any other, use your own key: /provider"
+    : "Context · price per Mtok (input / output / cached) · type to search all models";
 }
 
 /**

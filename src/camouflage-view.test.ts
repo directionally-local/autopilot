@@ -3,14 +3,14 @@ import assert from "node:assert";
 import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { catchDlAuth, helpFooter, helpOptions, listMentionDir, modelOptions, noticeSeverity, queuePlanOptions, rendererExitIsUserQuit, selectAllowsFilter, shouldSendSubagentPolicyNotice, splitBangResult, statusSegments, syncSlashCommands, toolOutputWithCommand, toolRow, permissionDetail, toolSummary, validateCommandName, View, walkFiles } from "./camouflage-view.js";
+import { catchDlAuth, helpFooter, helpOptions, listMentionDir, modelOptions, modelPickerSubtitle, noticeSeverity, queuePlanOptions, rendererExitIsUserQuit, selectAllowsFilter, shouldSendSubagentPolicyNotice, splitBangResult, statusSegments, syncSlashCommands, toolOutputWithCommand, toolRow, permissionDetail, toolSummary, validateCommandName, View, walkFiles } from "./camouflage-view.js";
 import { PENDING_CONFIRMATION_TITLE } from "./ui/terminal-title.js";
 import { attachLifecycle } from "./camouflage-lifecycle.test-support.js";
 import type { AppActions, AppSnapshot } from "./ui/app-bridge.js";
 import type { ChatEvent } from "./ui/view-types.js";
 import { listModels, registerProviderModels } from "./models/registry.js";
 import { DL_PROVIDER_ID, DlError, dlFreeModelEntries, normalizeDlMe, setLastKnownDlMe } from "./providers/directionally-local.js";
-import { parseDlProviders, setDlProvidersCache, type DlUsableModel } from "./providers/dl-free-providers.js";
+import { DL_FALLBACK_PROVIDERS, parseDlProviders, setDlProvidersCache, type DlUsableModel } from "./providers/dl-free-providers.js";
 import { bashTool } from "./tools/bash.js";
 import { jobStartTool } from "./tools/jobs.js";
 
@@ -445,6 +445,65 @@ describe("Camouflage: an expired sign-in is a prompt, not a rejection", () => {
 
 const settle = () => new Promise((r) => setTimeout(r, 120));
 const permission = { tool: { name: "bash", description: "", parameters: {}, needsPermission: true, run: async () => "" } as never, args: { command: "rm -rf build" } };
+
+describe("modelPickerSubtitle", () => {
+  it("uses the usual strings when ok or absent", () => {
+    assert.equal(modelPickerSubtitle({ freeOnly: true }), "The free tier has this one model. For any other, use your own key: /provider");
+    assert.equal(modelPickerSubtitle({ freeOnly: false }), "Context · price per Mtok (input / output / cached) · type to search all models");
+    assert.equal(
+      modelPickerSubtitle({ freeOnly: true, catalog: { state: "ok", providerId: "directionally-local", fetchedAt: 1 } }),
+      "The free tier has this one model. For any other, use your own key: /provider",
+    );
+  });
+
+  it("includes the status line when stale, unavailable or auth", () => {
+    const stale = modelPickerSubtitle({
+      freeOnly: true,
+      catalog: { state: "stale", providerId: "directionally-local", fetchedAt: Date.parse("2026-12-21T07:02:00Z"), problem: { kind: "unavailable", reason: "network", message: "offline" } },
+    });
+    assert.match(stale, /last known list/);
+    assert.match(stale, /reopening \/model retries/);
+    const unavailable = modelPickerSubtitle({
+      freeOnly: false,
+      catalog: { state: "unavailable", providerId: "directionally-local", problem: { kind: "unavailable", reason: "http", status: 503, message: "dl answered HTTP 503" } },
+    });
+    assert.match(unavailable, /HTTP 503/);
+    assert.match(unavailable, /built-in/);
+    const auth = modelPickerSubtitle({
+      freeOnly: true,
+      catalog: { state: "auth", providerId: "directionally-local", problem: { kind: "auth", status: 401, code: "invalid_token", message: "dl answered HTTP 401" } },
+      env: { AUTOPILOT_DL_FREE_TOKEN: `dl_sk_abc_aaaaaaaaaaaa_${"A".repeat(43)}`, AUTOPILOT_LAUNCHED_BY: "dl" } as NodeJS.ProcessEnv,
+    });
+    assert.match(auth, /Your model list is unavailable/);
+  });
+
+  it("the model picker subtitle carries the dl catalog status line when non-ok", async () => {
+    const keys = ["OPENROUTER_API_KEY", "OPENROUTER_KEY", "REQUESTY_API_KEY", "BASE_URL", "API_KEY", "AUTOPILOT_PROVIDER", "AUTOPILOT_DL_FREE_TOKEN", "AUTOPILOT_LAUNCHED_BY", "XDG_CONFIG_HOME"];
+    const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    for (const k of keys) delete process.env[k];
+    process.env.XDG_CONFIG_HOME = await mkdtemp(join(tmpdir(), "cam-view-cfg-"));
+    try {
+      registerProviderModels(DL_PROVIDER_ID, dlFreeModelEntries(), {
+        status: { state: "unavailable", providerId: DL_PROVIDER_ID, problem: { kind: "unavailable", reason: "http", status: 503, message: "dl answered HTTP 503" } },
+      });
+      setDlProvidersCache(DL_FALLBACK_PROVIDERS);
+      const { view, prompts } = await fakeView({ select: [null] });
+      view.sync(baseSnapshot({ modals: ["model"] }));
+      await settle();
+      const spec = prompts.find((p) => p.type === "select")?.payload as { subtitle?: string } | undefined;
+      assert.match(String(spec?.subtitle), /HTTP 503/);
+      assert.match(String(spec?.subtitle), /reopening \/model retries/);
+      view.dispose();
+    } finally {
+      for (const k of keys) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k]!;
+      }
+      registerProviderModels(DL_PROVIDER_ID, []);
+      setDlProvidersCache(null);
+    }
+  });
+});
 
 describe("Camouflage /queue plan", () => {
   it("shows the queued follow-ups and answers the picker, so the queue can drain", async () => {

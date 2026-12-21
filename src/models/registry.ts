@@ -145,6 +145,20 @@ let requestyFeatured: string[] = [];
  */
 let providerIndex: Map<string, ModelEntry> = new Map();
 let providerCatalogId: string | null = null;
+let providerCatalogIdentity: string | undefined;
+let providerCatalogStatus: ProviderCatalogStatus | undefined;
+
+/** Why a provider's catalog could not be read (see provider-catalog.ts). */
+export type ProviderCatalogProblem =
+  | { kind: "auth"; status: number; code?: string; message: string }
+  | { kind: "unavailable"; reason: "network" | "http" | "malformed"; status?: number; message: string };
+
+/** The state of the active provider's catalog: fresh, stale (last known list kept), or unavailable. */
+export type ProviderCatalogStatus =
+  | { state: "ok"; providerId: string; fetchedAt: number }
+  | { state: "stale"; providerId: string; fetchedAt: number; problem: ProviderCatalogProblem }
+  | { state: "auth"; providerId: string; problem: ProviderCatalogProblem }
+  | { state: "unavailable"; providerId: string; problem: ProviderCatalogProblem };
 /**
  * Entries handed over by whoever could load the live catalog, for a process that can't:
  * a Hotcell cell gets its model's entry from the dl server, since the cell's gateway
@@ -153,9 +167,26 @@ let providerCatalogId: string | null = null;
 const hintIndex = new Map<string, ModelEntry>();
 
 /** Register (or clear, with an empty list) the active provider's catalog (see provider-catalog.ts). */
-export function registerProviderModels(providerId: string, entries: ModelEntry[]): void {
+export function registerProviderModels(providerId: string, entries: ModelEntry[], meta?: { identity?: string; status?: ProviderCatalogStatus }): void {
   providerIndex = new Map(entries.map((m) => [m.id, m]));
   providerCatalogId = entries.length > 0 ? providerId : null;
+  providerCatalogIdentity = meta?.identity;
+  providerCatalogStatus = meta?.status;
+}
+
+/** The active provider's catalog status, when the loader recorded one. */
+export function getProviderCatalogStatus(): ProviderCatalogStatus | undefined {
+  return providerCatalogStatus;
+}
+
+/** The endpoint+credential identity the active provider's catalog was loaded for. */
+export function getProviderCatalogIdentity(): string | undefined {
+  return providerCatalogIdentity;
+}
+
+/** Update the active provider's catalog status without replacing its entries. */
+export function setProviderCatalogStatus(status: ProviderCatalogStatus | undefined): void {
+  providerCatalogStatus = status;
 }
 
 /** The provider whose catalog is registered, or null when OpenRouter/Requesty (or nothing) is. */
