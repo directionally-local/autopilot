@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.40.3](https://github.com/directionally-local/autopilot/compare/v3.40.2...v3.40.3) (2026-12-19)
+
+
+### Bug Fixes
+
+* **auth:** reconnect standalone Autopilot with existing dl keys ([#1379](https://github.com/directionally-local/autopilot/issues/1379)) ([798781b](https://github.com/directionally-local/autopilot/commit/798781be908929210892149b62ab33bc2760ca74))
+
 ## [3.40.2](https://github.com/directionally-local/autopilot/compare/v3.40.1...v3.40.2) (2026-12-19)
 
 
