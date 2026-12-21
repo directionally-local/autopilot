@@ -108,6 +108,59 @@ export function runningSessionJobs(
   }
 }
 
+/** What the turn knows about whether it edited code since its last test run. */
+export interface HeadlessContractState {
+  filesEdited: boolean;
+}
+
+const SELF_TEST_TEXT_RE = /\bassert\b|\bpytest\b|\bunittest\b|node\s+--test|tsx\s+--test|npm\s+(?:run\s+)?test|vitest|jest|cargo\s+test|go\s+test|pnpm\s+(?:run\s+)?test|yarn\s+(?:run\s+)?test/;
+
+function isSelfTestCommand(command: string): boolean {
+  return isTestCommand(command) || /\bassert\b/i.test(command);
+}
+
+/** Track whether a headless turn has edited code since its last test/self-test. */
+export function recordHeadlessToolCall(state: HeadlessContractState, toolName: string, args: unknown): void {
+  const record = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
+  if (toolName === "write" || toolName === "edit") {
+    state.filesEdited = true;
+    return;
+  }
+  if (toolName === "bash") {
+    const command = typeof record.command === "string" ? record.command : "";
+    if (isSelfTestCommand(command)) state.filesEdited = false;
+    return;
+  }
+  if (toolName === "execute_code") {
+    // Code Mode: most edits and test runs happen inside execute_code scripts. A script that only
+    // runs a command (api.bash, e.g. a python self-test) or names a test runner counts as a test
+    // pass; a script that writes/edits and tests in one call ends verified; a write without a test
+    // run in the same call leaves the code unverified until a later test call.
+    const code = typeof record.code === "string" ? record.code : "";
+    const writes = /\b(?:api|tools?)\.write\s*\(|\b(?:api|tools?)\.edit\s*\(/.test(code);
+    const selfTests = /\bapi\.bash\s*\(/.test(code) || SELF_TEST_TEXT_RE.test(code);
+    if (writes) state.filesEdited = !selfTests;
+    else if (selfTests) state.filesEdited = false;
+    return;
+  }
+  if (toolName === "job_start") {
+    const command = typeof record.command === "string" ? record.command : "";
+    if (isSelfTestCommand(command)) state.filesEdited = false;
+  }
+}
+
+export const HEADLESS_CONTRACT_NUDGE = [
+  "<system-reminder>",
+  "Contract and edge-case pass — before your final answer:",
+  "You changed code after your last test run, or have not self-tested yet. Do the contract and edge-case pass now: re-read the user's instructions and the stub you edited; check the exact input/output shapes (types, ordering, formatting, trailing newlines) and every example, flag, rule and boundary the instructions mention; write and run a small self-test covering each of them plus edge cases (empty inputs, duplicates, multi-character tokens such as a \"10\" card, exact output formatting); fix any mismatch and re-run until it passes; run the repository's own test command too if there is one; and name the self-test command and its result in your final answer.",
+  "</system-reminder>",
+].join("\n");
+
+/** The contract nudge when code was edited since the last test run, else null. */
+export function headlessContractNotice(state: HeadlessContractState): string | null {
+  return state.filesEdited ? HEADLESS_CONTRACT_NUDGE : null;
+}
+
 /** The nudge, or null when there is nothing outstanding. */
 export function completionGateNotice(input: CompletionGateNoticeInput): string | null {
   const parts: string[] = [];

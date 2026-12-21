@@ -8,7 +8,15 @@ import type { ToolExecutor, ToolResult } from "../tools/executor.js";
 import { JobManager } from "../jobs/manager.js";
 import type { ChatMessage } from "./messages.js";
 import type { ToolSpec } from "../tools/registry.js";
-import { completionGateNotice, isTestCommand, recordBashResult, runningSessionJobs } from "./completion-gate.js";
+import {
+  completionGateNotice,
+  headlessContractNotice,
+  isTestCommand,
+  recordBashResult,
+  recordHeadlessToolCall,
+  runningSessionJobs,
+  type HeadlessContractState,
+} from "./completion-gate.js";
 
 const originalFetch = globalThis.fetch;
 afterEach(() => {
@@ -19,6 +27,14 @@ const bashToolSpec: ToolSpec = {
   name: "bash",
   description: "Run a shell command.",
   parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+  needsPermission: false,
+  run: async () => "unused",
+};
+
+const writeToolSpec: ToolSpec = {
+  name: "write",
+  description: "Write a file.",
+  parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"] },
   needsPermission: false,
   run: async () => "unused",
 };
@@ -125,6 +141,72 @@ describe("recordBashResult", () => {
   });
 });
 
+describe("recordHeadlessToolCall", () => {
+  it("marks files edited on write and edit", () => {
+    for (const tool of ["write", "edit"]) {
+      const state: HeadlessContractState = { filesEdited: false };
+      recordHeadlessToolCall(state, tool, { path: "/tmp/x.ts" });
+      assert.strictEqual(state.filesEdited, true, tool);
+    }
+  });
+
+  it("clears files edited on test and self-test bash commands", () => {
+    for (const command of ["npm test", "python3 - <<'EOF'\nassert True\nEOF"]) {
+      const state: HeadlessContractState = { filesEdited: true };
+      recordHeadlessToolCall(state, "bash", { command });
+      assert.strictEqual(state.filesEdited, false, command);
+    }
+  });
+
+  it("leaves files edited unchanged on non-test bash commands", () => {
+    const state: HeadlessContractState = { filesEdited: true };
+    recordHeadlessToolCall(state, "bash", { command: "ls" });
+    assert.strictEqual(state.filesEdited, true);
+  });
+
+  it("tracks execute_code writes and self-tests", () => {
+    const writeOnly: HeadlessContractState = { filesEdited: false };
+    recordHeadlessToolCall(writeOnly, "execute_code", { code: "api.write({ path: 'x', content: 'y' })" });
+    assert.strictEqual(writeOnly.filesEdited, true);
+
+    const writeAndTest: HeadlessContractState = { filesEdited: true };
+    recordHeadlessToolCall(writeAndTest, "execute_code", {
+      code: `api.write({ path: 'x', content: 'y' }); api.bash({ command: "python3 -c 'assert True'" })`,
+    });
+    assert.strictEqual(writeAndTest.filesEdited, false);
+
+    // A write and a command in one script: the model self-tests in the same call and reads the output.
+    const writeThenRun: HeadlessContractState = { filesEdited: false };
+    recordHeadlessToolCall(writeThenRun, "execute_code", { code: "api.write({ path: 'x', content: 'y' }); api.bash({ command: 'python3 -c \"assert 1 == 1\"' })" });
+    assert.strictEqual(writeThenRun.filesEdited, false);
+
+    const testOnly: HeadlessContractState = { filesEdited: true };
+    recordHeadlessToolCall(testOnly, "execute_code", { code: "await api.bash({ command: 'python3 -c \"assert 1 == 1\"' })" });
+    assert.strictEqual(testOnly.filesEdited, false);
+
+    const readOnly: HeadlessContractState = { filesEdited: true };
+    recordHeadlessToolCall(readOnly, "execute_code", { code: "api.read({ path: 'x' }); api.grep({ pattern: 'y' })" });
+    assert.strictEqual(readOnly.filesEdited, true);
+  });
+
+  it("clears files edited on a test job_start", () => {
+    const state: HeadlessContractState = { filesEdited: true };
+    recordHeadlessToolCall(state, "job_start", { command: "npm test" });
+    assert.strictEqual(state.filesEdited, false);
+  });
+});
+
+describe("headlessContractNotice", () => {
+  it("is null when clean and returns the nudge when files were edited", () => {
+    assert.strictEqual(headlessContractNotice({ filesEdited: false }), null);
+    const notice = headlessContractNotice({ filesEdited: true });
+    assert.ok(notice);
+    assert.match(notice, /<system-reminder>/);
+    assert.match(notice, /Contract and edge-case pass/);
+    assert.match(notice, /self-test/);
+  });
+});
+
 describe("runAgentTurn completion gate", () => {
   it("surfaces a failed test before the final answer", async () => {
     const messages: ChatMessage[] = [
@@ -228,5 +310,111 @@ describe("runAgentTurn completion gate", () => {
       cleanup.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+function toolCallEvents(id: string, name: string, args: Record<string, unknown>): unknown[] {
+  return [
+    { choices: [{ delta: { tool_calls: [{ index: 0, id, type: "function", function: { name, arguments: JSON.stringify(args) } }] } }] },
+    { choices: [{ finish_reason: "tool_calls" }] },
+  ];
+}
+
+function contractExecutor(): ToolExecutor {
+  return {
+    list: () => [bashToolSpec, writeToolSpec],
+    run: async (call: { id: string; name: string; arguments?: string }): Promise<ToolResult> => ({
+      tool_call_id: call.id,
+      name: call.name,
+      content: call.name === "bash" ? "exit=0" : "wrote file",
+      ok: true,
+      meta: call.name === "bash" ? { exitCode: 0 } : undefined,
+    }),
+  } as unknown as ToolExecutor;
+}
+
+describe("runAgentTurn headless contract pass", () => {
+  it("nudges once after a write before the final answer", async () => {
+    const messages: ChatMessage[] = [
+      { role: "system", content: "test" },
+      { role: "user", content: "implement the function" },
+    ];
+    const model = scriptedModel([
+      toolCallEvents("call-1", "write", { path: "/tmp/x.ts", content: "export const x = 1;" }),
+      finalAnswer("Done."),
+      finalAnswer("Self-test passed."),
+    ]);
+
+    await runAgentTurn({
+      openrouterApiKey: "sk-or-test",
+      model: "test/model",
+      messages,
+      tools: [bashToolSpec, writeToolSpec],
+      executor: contractExecutor(),
+      cwd: "/tmp",
+      headless: true,
+      signal: new AbortController().signal,
+      callbacks: { askPermission: async () => "allow" },
+    });
+
+    assert.equal(model.calls.length, 3, "the contract nudge adds one round trip");
+    const nudgeText = model.calls[2]!.messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n");
+    assert.match(nudgeText, /Contract and edge-case pass/);
+    assert.equal(messages.at(-1)?.role, "assistant");
+    assert.match(String(messages.at(-1)?.content), /Self-test passed/);
+  });
+
+  it("does not nudge when a self-test bash command follows the write", async () => {
+    const messages: ChatMessage[] = [
+      { role: "system", content: "test" },
+      { role: "user", content: "implement the function" },
+    ];
+    const model = scriptedModel([
+      toolCallEvents("call-1", "write", { path: "/tmp/x.ts", content: "export const x = 1;" }),
+      toolCallEvents("call-2", "bash", { command: "python3 - <<'EOF'\nassert True\nEOF" }),
+      finalAnswer("Done and self-tested."),
+    ]);
+
+    await runAgentTurn({
+      openrouterApiKey: "sk-or-test",
+      model: "test/model",
+      messages,
+      tools: [bashToolSpec, writeToolSpec],
+      executor: contractExecutor(),
+      cwd: "/tmp",
+      headless: true,
+      signal: new AbortController().signal,
+      callbacks: { askPermission: async () => "allow" },
+    });
+
+    assert.equal(model.calls.length, 3, "no extra nudge round trip");
+    const allText = model.calls.map((call) => call.messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n")).join("\n");
+    assert.doesNotMatch(allText, /Contract and edge-case pass/);
+  });
+
+  it("does not nudge a non-headless run", async () => {
+    const messages: ChatMessage[] = [
+      { role: "system", content: "test" },
+      { role: "user", content: "implement the function" },
+    ];
+    const model = scriptedModel([
+      toolCallEvents("call-1", "write", { path: "/tmp/x.ts", content: "export const x = 1;" }),
+      finalAnswer("Done."),
+    ]);
+
+    await runAgentTurn({
+      openrouterApiKey: "sk-or-test",
+      model: "test/model",
+      messages,
+      tools: [bashToolSpec, writeToolSpec],
+      executor: contractExecutor(),
+      cwd: "/tmp",
+      signal: new AbortController().signal,
+      callbacks: { askPermission: async () => "allow" },
+    });
+
+    assert.equal(model.calls.length, 2, "non-headless runs get no contract nudge");
+    const allText = model.calls.map((call) => call.messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n")).join("\n");
+    assert.doesNotMatch(allText, /Contract and edge-case pass/);
   });
 });
