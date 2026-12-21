@@ -943,6 +943,15 @@ async function errorFrom(res: Response, what: string, where: DlWhere = "session"
 /** Env var with an invite (referral) code to send with the sign-in; dl sets it after installing from dl.new/r/<code>. */
 export const DL_REFERRAL_ENV = "DL_REFERRAL";
 
+/** Env var with the install id dl sets when it installs Autopilot. */
+export const DL_INSTALL_ID_ENV = "DL_INSTALL_ID";
+
+/** An install id as it may be sent: 32 lowercase hex characters. Undefined otherwise. */
+export function cleanInstallId(raw: string | undefined | null): string | undefined {
+  const v = raw?.trim();
+  return v && /^[0-9a-f]{32}$/.test(v) ? v : undefined;
+}
+
 /** A referral code as it may be sent: letters, digits, "-" and "_", or a dl.new/r/<code> link. Undefined otherwise. */
 export function cleanReferralCode(raw: string | undefined | null): string | undefined {
   const v = raw?.trim();
@@ -994,11 +1003,16 @@ export async function startDlDeviceFlow(
     }
   };
   const referral = cleanReferralCode(opts.referralCode);
-  let res = await post(referral ? { referral_code: referral } : {});
+  const installId = cleanInstallId((opts.env ?? process.env)[DL_INSTALL_ID_ENV]);
+  const body = (withReferral: boolean): Record<string, string> => ({
+    ...(withReferral && referral ? { referral_code: referral } : {}),
+    ...(installId ? { install_id: installId } : {}),
+  });
+  let res = await post(body(true));
   // A server that doesn't take this referral code (unknown, used up): sign in without it rather than not at all.
   if (!res.ok && referral && (res.status === 400 || res.status === 422)) {
     const err = parseDlError(await readJson(res.clone()));
-    if (!err || !dlDenialOf(err.code, err.reason, err.pausedForEveryone)) res = await post({});
+    if (!err || !dlDenialOf(err.code, err.reason, err.pausedForEveryone)) res = await post(body(false));
   }
   if (!res.ok) throw await errorFrom(res, "Starting the Directionally Local sign-in", opts.where ?? "signin");
   const d = (await readJson(res)) as Partial<{
