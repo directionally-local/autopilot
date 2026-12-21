@@ -1,5 +1,13 @@
 # Changelog
 
+## [3.40.4](https://github.com/directionally-local/autopilot/compare/v3.40.3...v3.40.4) (2026-12-21)
+
+
+### Bug Fixes
+
+* **catalog:** keep dl model list on failed refresh and say why (ENG-847) ([#1381](https://github.com/directionally-local/autopilot/issues/1381)) ([25fcc58](https://github.com/directionally-local/autopilot/commit/25fcc58124b0b37a8ebb3865cd0b53478ecca833))
+* **cli:** name a provider/model mismatch before sending, with the remedy (ENG-829) ([#1382](https://github.com/directionally-local/autopilot/issues/1382)) ([31afa69](https://github.com/directionally-local/autopilot/commit/31afa694d9aa68555a6c3d8280e3c1bd6f33a414))
+
 ## [3.40.3](https://github.com/directionally-local/autopilot/compare/v3.40.2...v3.40.3) (2026-12-19)
 
 
