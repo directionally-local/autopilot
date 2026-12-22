@@ -1,5 +1,13 @@
 # Changelog
 
+## [3.41.1](https://github.com/directionally-local/autopilot/compare/v3.41.0...v3.41.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **acp:** drop "free tier" from ACP auth method text ([#1388](https://github.com/directionally-local/autopilot/issues/1388)) ([11390a9](https://github.com/directionally-local/autopilot/commit/11390a991d722157ee3d03bc437a586da3763a71))
+* **dl:** accept /v1/providers access "plan" (GLM 5.3 Flash, Hy4 Flash) (ENG-1007) ([#1390](https://github.com/directionally-local/autopilot/issues/1390)) ([b30ce0b](https://github.com/directionally-local/autopilot/commit/b30ce0b60c135148f7592581ab635207b6d69694))
+
 ## [3.41.0](https://github.com/directionally-local/autopilot/compare/v3.40.4...v3.41.0) (2026-12-21)
 
 
