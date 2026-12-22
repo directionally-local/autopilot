@@ -337,7 +337,7 @@ export function createAcpAgent(opts: AcpAgentOptions = {}): AgentApp {
     if (!config) {
       throw RequestError.authRequired(
         undefined,
-        "Sign in to dl's free tier (or set up a provider) first: run `dl` or `autopilot auth directionally-local` in a terminal.",
+        "Sign in to dl (or set up a provider) first: run `dl` or `autopilot auth directionally-local` in a terminal.",
       );
     }
     const cwd = resolve(input.cwd);
@@ -613,14 +613,14 @@ export function authMethods(caps: ClientCapabilities | undefined): AuthMethod[] 
       type: "terminal",
       id: AUTH_TERMINAL,
       name: "Sign in to dl",
-      description: "Free tier: sign in with GitHub in a terminal. Uses any provider Autopilot is already set up with otherwise.",
+      description: "Sign in with GitHub in a terminal. Uses any provider Autopilot is already set up with otherwise.",
       args: LOGIN_ARGS,
     });
   }
   methods.push({
     id: AUTH_AGENT,
     name: "Sign in to dl in the browser",
-    description: "Free tier: opens GitHub's device sign-in in your browser.",
+    description: "Opens GitHub's device sign-in in your browser.",
   });
   return methods;
 }
