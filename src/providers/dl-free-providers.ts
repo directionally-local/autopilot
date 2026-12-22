@@ -391,21 +391,17 @@ export interface DlUsableModel {
 /**
  * Whether /v1/me lets this person use a model of this access level: "free" always;
  * "pro" on Pro only; "plan" (a paid-plan model with its own weekly caps, e.g. GLM 5.3
- * Flash, Hy4 Flash: served on Starter, Plus and Max, never on Free) on a paying plan
- * (me.plan === "pro") but not on the internal Starter level; "trusted" and "opt-in"
- * not on Starter, else when its family's weekly budget is above $0 (or uncapped).
- * Undefined when /v1/me doesn't say (no account read, or no budget for that family):
- * /v1/models then decides.
+ * Flash, Hy4 Flash: served on Starter, Plus and Max, never on Free) only on a paying
+ * account (me.plan === "pro"; /v1/me sends no level), so a Free account is refused;
+ * "trusted" and "opt-in" not on Starter, else when its family's weekly budget is
+ * above $0 (or uncapped). Undefined when /v1/me doesn't say (no account read, or no
+ * budget for that family): /v1/models then decides.
  */
 export function dlAccessAllowed(model: Pick<DlProviderModel, "access" | "family">, me: Pick<DlMe, "plan" | "level" | "budgets"> | null | undefined): boolean | undefined {
   if (model.access === "free") return true;
   if (!me) return undefined;
   if (model.access === "pro") return me.plan === "pro";
-  if (model.access === "plan") {
-    if (me.plan === "free") return false;
-    if (me.level === "starter") return false;
-    return true;
-  }
+  if (model.access === "plan") return me.plan === "pro";
   if (me.level === "starter") return false;
   const budget = (me.budgets as Record<string, { usdPerWeek: number | null } | undefined> | undefined)?.[model.family];
   if (!budget) return undefined;

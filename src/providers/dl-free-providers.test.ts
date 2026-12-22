@@ -194,13 +194,12 @@ describe("usableDlModels", () => {
     assert.equal(dlAccessAllowed(pro.providers[0]!.models[0]!, { plan: "free" }), false);
     assert.deepEqual(usableDlModels(pro, { me: { plan: "pro" } }).map((m) => m.id), ["gpt-6-luna"]);
   });
-  it("plan models: paying plans only, never Free or the internal Starter level", () => {
+  it("plan models: paying accounts only (me.plan === pro), never Free", () => {
     const plan = parseDlProviders({ providers: [{ id: "p", name: "P", models: [model({ id: "zai/glm-5.3-flash", access: "plan" })] }] })!;
     const m = plan.providers[0]!.models[0]!;
     assert.equal(dlAccessAllowed(m, { plan: "pro" }), true);
-    assert.equal(dlAccessAllowed(m, { plan: "pro", level: "full" }), true);
     assert.equal(dlAccessAllowed(m, { plan: "free" }), false);
-    assert.equal(dlAccessAllowed(m, { plan: "pro", level: "starter" }), false);
+    assert.equal(dlAccessAllowed(m, {}), false);
     assert.equal(dlAccessAllowed(m, null), undefined);
     assert.equal(dlAccessAllowed(m, undefined), undefined);
   });
