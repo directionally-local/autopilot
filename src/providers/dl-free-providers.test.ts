@@ -87,10 +87,40 @@ describe("parseDlProviders", () => {
     assert.equal(parsed.providers[0]!.models[0]!.tokensPerSecond, 85.4);
     assert.equal(parsed.providers[1]!.models[0]!.tokensPerSecond, null);
   });
+  it("keeps a model with access plan and drops unknown access values", () => {
+    const parsed = parseDlProviders({
+      providers: [
+        {
+          id: "zai",
+          name: "Z.ai",
+          models: [
+            model({ id: "z-ai/glm-5.3-flash", name: "GLM 5.3 Flash", family: "glm", access: "plan" }),
+            model({ id: "tencent/hy4-flash", name: "Hy4 Flash", family: "hy4", access: "plan" }),
+            model({ id: "m", access: "secret" }),
+          ],
+        },
+      ],
+    })!;
+    assert.deepEqual(parsed.providers[0]!.models.map((m) => [m.id, m.access]), [
+      ["z-ai/glm-5.3-flash", "plan"],
+      ["tencent/hy4-flash", "plan"],
+    ]);
+  });
   it("is null for a body with nothing usable", () => {
     assert.equal(parseDlProviders(null), null);
     assert.equal(parseDlProviders({ providers: [] }), null);
     assert.equal(parseDlProviders({ error: "not_found" }), null);
+  });
+});
+
+describe("dlAccessAllowed", () => {
+  const planModel = { access: "plan" as const, family: "glm" };
+  it("plan models are on paid plans only, never the Free plan", () => {
+    assert.equal(dlAccessAllowed(planModel, { plan: "free" }), false);
+    assert.equal(dlAccessAllowed(planModel, { plan: "free", level: "starter" }), false);
+    assert.equal(dlAccessAllowed(planModel, { plan: "pro", budgets: { deepseek: { usdPerWeek: 0, spentUsd: 0 } } }), true);
+    assert.equal(dlAccessAllowed(planModel, { plan: "pro", level: "starter" }), true);
+    assert.equal(dlAccessAllowed(planModel, null), undefined);
   });
 });
 
@@ -174,6 +204,14 @@ describe("usableDlModels", () => {
     const pro = parseDlProviders({ providers: [{ id: "p", name: "P", models: [model({ id: "gpt-6-luna", access: "pro" })] }] })!;
     assert.equal(dlAccessAllowed(pro.providers[0]!.models[0]!, { plan: "free" }), false);
     assert.deepEqual(usableDlModels(pro, { me: { plan: "pro" } }).map((m) => m.id), ["gpt-6-luna"]);
+  });
+  it("plan models are kept on a paid plan and left out on the Free plan", () => {
+    const planList = parseDlProviders({
+      providers: [{ id: "zai", name: "Z.ai", models: [model({ id: "z-ai/glm-5.3-flash", name: "GLM 5.3 Flash", family: "glm", access: "plan" })] }],
+    })!;
+    const modelIds = new Set(["z-ai/glm-5.3-flash"]);
+    assert.deepEqual(usableDlModels(planList, { modelIds, me: { plan: "pro", level: "full", budgets: {} } }).map((m) => m.id), ["z-ai/glm-5.3-flash"]);
+    assert.deepEqual(usableDlModels(planList, { modelIds, me: { plan: "free" } }).map((m) => m.id), []);
   });
 });
 
