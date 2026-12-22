@@ -17,7 +17,7 @@ import { gatedFetch, type HostResolver, type PrivateHttpWarningTracker } from ".
 import { DL_DEEPSEEK_MODEL, DL_FREE_MODELS, DL_PROVIDER_ID, describeDlError, dlFreeModelEntries, dlFreeModelEntry, dlSignInExpiredLine, type DlMe } from "./directionally-local.js";
 import { getModel, type ModelEntry, type ProviderCatalogProblem, type ProviderCatalogStatus } from "../models/registry.js";
 
-export type DlModelAccess = "free" | "trusted" | "opt-in" | "pro";
+export type DlModelAccess = "free" | "trusted" | "opt-in" | "pro" | "plan";
 export type DlModelStatus = "on" | "paused" | "out_of_credit";
 
 export interface DlProviderModel {
@@ -88,7 +88,7 @@ export const DL_FALLBACK_PROVIDERS: DlProviders = {
 const isRec = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const str = (v: unknown): string => (typeof v === "string" ? v : "");
 const numOrNull = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
-const ACCESS: readonly DlModelAccess[] = ["free", "trusted", "opt-in", "pro"];
+const ACCESS: readonly DlModelAccess[] = ["free", "trusted", "opt-in", "pro", "plan"];
 const STATUS: readonly DlModelStatus[] = ["on", "paused", "out_of_credit"];
 
 function parseModel(raw: unknown): DlProviderModel | null {
@@ -390,14 +390,18 @@ export interface DlUsableModel {
 
 /**
  * Whether /v1/me lets this person use a model of this access level: "free" always;
- * "pro" on Pro only; "trusted" and "opt-in" not on Starter, else when its family's
- * weekly budget is above $0 (or uncapped). Undefined when /v1/me doesn't say (no
- * account read, or no budget for that family): /v1/models then decides.
+ * "pro" on Pro only; "plan" (a paid-plan model with its own weekly caps, e.g. GLM 5.3
+ * Flash, Hy4 Flash: served on Starter, Plus and Max, never on Free) only on a paying
+ * account (me.plan === "pro"; /v1/me sends no level), so a Free account is refused;
+ * "trusted" and "opt-in" not on Starter, else when its family's weekly budget is
+ * above $0 (or uncapped). Undefined when /v1/me doesn't say (no account read, or no
+ * budget for that family): /v1/models then decides.
  */
 export function dlAccessAllowed(model: Pick<DlProviderModel, "access" | "family">, me: Pick<DlMe, "plan" | "level" | "budgets"> | null | undefined): boolean | undefined {
   if (model.access === "free") return true;
   if (!me) return undefined;
   if (model.access === "pro") return me.plan === "pro";
+  if (model.access === "plan") return me.plan === "pro";
   if (me.level === "starter") return false;
   const budget = (me.budgets as Record<string, { usdPerWeek: number | null } | undefined> | undefined)?.[model.family];
   if (!budget) return undefined;
