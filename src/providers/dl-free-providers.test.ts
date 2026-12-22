@@ -87,6 +87,25 @@ describe("parseDlProviders", () => {
     assert.equal(parsed.providers[0]!.models[0]!.tokensPerSecond, 85.4);
     assert.equal(parsed.providers[1]!.models[0]!.tokensPerSecond, null);
   });
+  it("keeps plan models (GLM 5.3 Flash, Hy4 Flash) and still drops unknown access", () => {
+    const parsed = parseDlProviders({
+      providers: [
+        {
+          id: "p",
+          name: "P",
+          models: [
+            model({ id: "zai/glm-5.3-flash", name: "GLM 5.3 Flash", family: "glm", access: "plan", tokensPerSecond: 40 }),
+            model({ id: "meta/hy4-flash", name: "Hy4 Flash", family: "hy4", access: "plan", tokensPerSecond: 90 }),
+            model({ id: "m", access: "secret", status: "on" }),
+          ],
+        },
+      ],
+    })!;
+    assert.deepEqual(parsed.providers[0]!.models.map((m) => [m.id, m.access]), [
+      ["zai/glm-5.3-flash", "plan"],
+      ["meta/hy4-flash", "plan"],
+    ]);
+  });
   it("is null for a body with nothing usable", () => {
     assert.equal(parseDlProviders(null), null);
     assert.equal(parseDlProviders({ providers: [] }), null);
@@ -174,6 +193,36 @@ describe("usableDlModels", () => {
     const pro = parseDlProviders({ providers: [{ id: "p", name: "P", models: [model({ id: "gpt-6-luna", access: "pro" })] }] })!;
     assert.equal(dlAccessAllowed(pro.providers[0]!.models[0]!, { plan: "free" }), false);
     assert.deepEqual(usableDlModels(pro, { me: { plan: "pro" } }).map((m) => m.id), ["gpt-6-luna"]);
+  });
+  it("plan models: paying plans only, never Free or the internal Starter level", () => {
+    const plan = parseDlProviders({ providers: [{ id: "p", name: "P", models: [model({ id: "zai/glm-5.3-flash", access: "plan" })] }] })!;
+    const m = plan.providers[0]!.models[0]!;
+    assert.equal(dlAccessAllowed(m, { plan: "pro" }), true);
+    assert.equal(dlAccessAllowed(m, { plan: "pro", level: "full" }), true);
+    assert.equal(dlAccessAllowed(m, { plan: "free" }), false);
+    assert.equal(dlAccessAllowed(m, { plan: "pro", level: "starter" }), false);
+    assert.equal(dlAccessAllowed(m, null), undefined);
+    assert.equal(dlAccessAllowed(m, undefined), undefined);
+  });
+  it("plan models in usableDlModels: DeepSeek first, then by speed; Free gets only DeepSeek", () => {
+    const list = parseDlProviders({
+      providers: [
+        {
+          id: "p",
+          name: "P",
+          models: [
+            model({}),
+            model({ id: "zai/glm-5.3-flash", name: "GLM 5.3 Flash", family: "glm", access: "plan", tokensPerSecond: 40 }),
+            model({ id: "meta/hy4-flash", name: "Hy4 Flash", family: "hy4", access: "plan", tokensPerSecond: 90 }),
+          ],
+        },
+      ],
+    })!;
+    const all = ["deepseek/deepseek-v4.1-flash-1017", "meta/hy4-flash", "zai/glm-5.3-flash"];
+    const modelIds = new Set(all);
+    assert.deepEqual(usableDlModels(list, { modelIds, me: { plan: "pro" } }).map((m) => m.id), all);
+    assert.deepEqual(usableDlModels(list, { modelIds, me: { plan: "free" } }).map((m) => m.id), ["deepseek/deepseek-v4.1-flash-1017"]);
+    assert.deepEqual(usableDlModels(list, { modelIds }).map((m) => m.id), all);
   });
 });
 
