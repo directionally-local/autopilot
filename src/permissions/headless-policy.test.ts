@@ -362,6 +362,26 @@ describe("headless runs don't commit, push or open PRs without --allow-git-write
     assert.equal((await decideHeadlessPermission(bash("gh pr create --title x"), opts())).reason, "git_write");
   });
 
+  it("denies gh pr merge, gh api writes, git update-ref and hidden wrappers without --allow-git-write", async () => {
+    for (const command of [
+      "gh pr merge 12 --merge",
+      "gh api repos/x/y/pulls/1/merge -X PUT",
+      "gh api repos/x/y/pulls/1/merge -f merged=true",
+      "git update-ref -d refs/heads/feature",
+      "git update-ref refs/heads/wip HEAD",
+      "sudo git commit -m x",
+      "bash <<EOF\ngit push\nEOF",
+      "python3 -c \"import os; os.system('git push')\"",
+      "echo Z2l0IHB1c2g= | base64 -d | sh",
+      "git$IFScommit -m x",
+      "node -e \"require('child_process').execSync('git push')\"",
+    ]) {
+      const d = await decideHeadlessPermission(bash(command), opts());
+      assert.equal(d.decision.decision, "deny", command);
+      assert.ok(d.reason === "git_write" || d.reason === "irreversible", `${command}: ${d.reason}`);
+    }
+  });
+
   it("denies github_create_pr and job_start git writes", async () => {
     const pr = await decideHeadlessPermission(call("github_create_pr", { owner: "o", repo: "r", title: "t", head: "h" }), opts());
     assert.equal(pr.decision.decision, "deny");
