@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { resolvePath } from "../util/paths.js";
-import { sensitivePathReason, writesCredentials } from "../util/sensitive-paths.js";
+import { sensitiveWritePathReason, writesCredentials } from "../util/sensitive-paths.js";
 import type { ToolSpec, ToolContext, ToolOutput, Task } from "./registry.js";
 import { runKimi } from "../agent/client.js";
 import { hasLlmAuth } from "../agent/llm-auth.js";
@@ -349,7 +349,7 @@ export const changelogImageTool: ToolSpec<ChangelogImageArgs> = {
   // Saving the PNG into a credentials location is flagged, like the write tool (T2-01).
   permissionReason: (args, ctx) =>
     typeof args.output === "string" && args.output
-      ? writesCredentials(sensitivePathReason(resolvePath(ctx.cwd, args.output)))
+      ? writesCredentials(sensitiveWritePathReason(resolvePath(ctx.cwd, args.output)))
       : null,
   render: (args) => ({ title: `Changelog image for ${args.owner ?? ""}/${args.repo ?? ""}` }),
   async run(args, ctx): Promise<ToolOutput> {

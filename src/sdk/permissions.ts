@@ -1,4 +1,5 @@
 import { isBlockedInPlanMode, isReadOnlyBash, type Mode } from "../mode.js";
+import { alwaysAskReason } from "../permissions/mode-policy.js";
 import type { PermissionHandler, PermissionRequest, PermissionDecision } from "./types.js";
 
 export function createDefaultPermissionHandler(options: {
@@ -6,7 +7,7 @@ export function createDefaultPermissionHandler(options: {
   onRequest?: (req: PermissionRequest) => void;
 }): PermissionHandler {
   return async (req) => {
-    if (options.mode === "auto") {
+    if (options.mode === "auto" && !alwaysAskReason(req)) {
       return "allow";
     }
 

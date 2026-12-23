@@ -8,7 +8,7 @@ import { readTool } from "../tools/read.js";
 import { grepTool } from "../tools/grep.js";
 import { assertWebUrl } from "../tools/browser.js";
 import { createDefaultPermissionHandler } from "../sdk/permissions.js";
-import { sensitivePathReason, sensitiveSearchRootReason } from "./sensitive-paths.js";
+import { sensitivePathReason, sensitiveSearchRootReason, sensitiveWritePathReason } from "./sensitive-paths.js";
 
 let home: string;
 let proj: string;
@@ -71,6 +71,36 @@ describe("sensitivePathReason", () => {
       assert.ok(sensitivePathReason(join(home, "xdg", "kimiflare", "config.json")));
     } finally {
       delete process.env.XDG_CONFIG_HOME;
+    }
+  });
+});
+
+describe("sensitiveWritePathReason", () => {
+  it("flags shell startup files, git hooks, launchd/systemd units, cron and credentials", () => {
+    for (const p of [
+      join(home, ".bashrc"),
+      join(home, ".zshrc"),
+      join(proj, ".git", "hooks", "pre-commit"),
+      join(home, "Library", "LaunchAgents", "x.plist"),
+      join(home, ".config", "systemd", "user", "x.service"),
+      "/etc/crontab",
+      join(home, ".ssh", "authorized_keys"),
+      join(home, ".config", "autopilot", "config.json"),
+    ]) {
+      assert.ok(sensitiveWritePathReason(p), p);
+    }
+    assert.match(sensitiveWritePathReason(join(home, ".bashrc")) ?? "", /^a shell startup file \(~\/\.bashrc\)$/);
+    assert.match(sensitiveWritePathReason(join(proj, ".git", "hooks", "pre-commit")) ?? "", /^a git hook \(/);
+  });
+
+  it("leaves ordinary project files alone", () => {
+    for (const p of [
+      join(proj, "src", "a.ts"),
+      join(proj, "src", "hooks", "useThing.ts"),
+      join(proj, "out.txt"),
+      join(proj, ".env" + "example"),
+    ]) {
+      assert.strictEqual(sensitiveWritePathReason(p), null, p);
     }
   });
 });

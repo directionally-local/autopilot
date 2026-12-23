@@ -83,6 +83,110 @@ export function sensitivePathReason(absPath: string): string | null {
   return reasonFor(given) ?? reasonFor(realOrSelf(given));
 }
 
+/** Shell startup files (exact) under the home directory. */
+const SHELL_STARTUP_HOME_FILES = [
+  ".bashrc", ".bash_profile", ".bash_login", ".profile", ".bash_logout",
+  ".zshenv", ".zshrc", ".zprofile", ".zlogin", ".zlogout",
+  ".cshrc", ".tcshrc", ".kshrc", ".inputrc", ".pam_environment",
+];
+/** Shell startup directories under the home directory. */
+const SHELL_STARTUP_HOME_DIRS = [".config/fish", ".config/environment.d"];
+/** System shell startup files. */
+const SHELL_STARTUP_SYSTEM_FILES = [
+  "/etc/profile", "/etc/environment", "/etc/inputrc", "/etc/bash.bashrc", "/etc/bashrc",
+  "/etc/zshrc", "/etc/zshenv", "/etc/zprofile", "/etc/zlogin",
+];
+/** System shell startup directories. */
+const SHELL_STARTUP_SYSTEM_DIRS = ["/etc/profile.d", "/etc/zsh"];
+
+const CRON_FILES = ["/etc/crontab", "/etc/at.allow", "/etc/at.deny"];
+const CRON_DIRS = [
+  "/etc/cron.d", "/etc/cron.hourly", "/etc/cron.daily", "/etc/cron.weekly", "/etc/cron.monthly",
+  "/var/spool/cron", "/usr/lib/cron/tabs", "/var/at/tabs",
+];
+
+function showHomePath(path: string): string {
+  const home = homedir();
+  if (path === home) return "~";
+  if (path.startsWith(home + sep)) return "~" + path.slice(home.length);
+  return path;
+}
+
+function persistentWriteReason(path: string): string | null {
+  const shown = showHomePath(path);
+  const home = homedir();
+  const config = configHome();
+
+  // Shell startup files and directories.
+  for (const name of SHELL_STARTUP_HOME_FILES) {
+    if (path === join(home, name)) return `a shell startup file (${shown})`;
+  }
+  for (const name of SHELL_STARTUP_HOME_DIRS) {
+    if (isWithin(path, join(home, name))) return `a shell startup file (${shown})`;
+    if (name.startsWith(".config/") && isWithin(path, join(config, name.slice(".config/".length)))) {
+      return `a shell startup file (${shown})`;
+    }
+  }
+  for (const p of SHELL_STARTUP_SYSTEM_FILES) {
+    if (path === p) return `a shell startup file (${shown})`;
+  }
+  for (const p of SHELL_STARTUP_SYSTEM_DIRS) {
+    if (isWithin(path, p)) return `a shell startup file (${shown})`;
+  }
+
+  // Git hooks: any /.git/hooks segment, or under <configHome>/git/hooks.
+  const segments = path.split(sep);
+  for (let i = 0; i + 1 < segments.length; i++) {
+    if (segments[i] === ".git" && segments[i + 1] === "hooks") return `a git hook (${shown})`;
+  }
+  if (isWithin(path, join(home, ".config", "git", "hooks")) || isWithin(path, join(config, "git", "hooks"))) {
+    return `a git hook (${shown})`;
+  }
+
+  // Cron.
+  for (const p of CRON_FILES) {
+    if (path === p) return `a cron file (${shown})`;
+  }
+  for (const p of CRON_DIRS) {
+    if (isWithin(path, p)) return `a cron file (${shown})`;
+  }
+
+  // launchd.
+  for (const p of [
+    join(home, "Library/LaunchAgents"),
+    "/Library/LaunchAgents",
+    "/Library/LaunchDaemons",
+    "/System/Library/LaunchAgents",
+    "/System/Library/LaunchDaemons",
+  ]) {
+    if (isWithin(path, p)) return `a launchd agent (${shown})`;
+  }
+
+  // systemd user units.
+  for (const p of [join(home, ".config/systemd"), join(config, "systemd"), "/etc/systemd", "/usr/lib/systemd", "/lib/systemd"]) {
+    if (isWithin(path, p)) return `a systemd unit (${shown})`;
+  }
+
+  // XDG autostart.
+  for (const p of [join(home, ".config/autostart"), join(config, "autostart"), "/etc/xdg/autostart"]) {
+    if (isWithin(path, p)) return `an autostart entry (${shown})`;
+  }
+  return null;
+}
+
+/**
+ * Why writing this absolute path needs the user's permission, or null when it
+ * does not: credentials (sensitivePathReason) plus persistent-write targets
+ * such as shell startup files, git hooks, cron/launchd/systemd units and XDG
+ * autostart entries. Checked as given and with symlinks resolved.
+ */
+export function sensitiveWritePathReason(absPath: string): string | null {
+  const direct = sensitivePathReason(absPath);
+  if (direct) return direct;
+  const given = resolve(absPath);
+  return persistentWriteReason(given) ?? persistentWriteReason(realOrSelf(given));
+}
+
 /**
  * The same for a recursive search root: also true when the search would
  * walk into a credentials location. Searches skip hidden entries, so a

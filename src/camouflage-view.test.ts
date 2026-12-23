@@ -696,6 +696,11 @@ describe("statusSegments", () => {
     assert.strictEqual(statusSegments(baseSnapshot()).code, "");
   });
 
+  it("always shows the active mode, even when modes are off", () => {
+    assert.strictEqual(statusSegments(baseSnapshot({ modesEnabled: false, mode: "auto" })).mode, "auto");
+    assert.strictEqual(statusSegments(baseSnapshot({ modesEnabled: false, mode: "edit" })).mode, "edit");
+  });
+
   it("shows the provider destination host", () => {
     assert.strictEqual(statusSegments(baseSnapshot({ providerHost: "api.example.com" })).provider, "api.example.com");
     assert.strictEqual(statusSegments(baseSnapshot()).provider, "");

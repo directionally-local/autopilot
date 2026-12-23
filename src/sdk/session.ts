@@ -31,6 +31,7 @@ import { sessionFileCompactionTarget, type CompactionTarget } from "../agent/con
 import { resolveSdkConfig } from "./config.js";
 import type { CreateSessionOptions, AutopilotSession, SessionEvent, SessionUsage, SessionStatus, PromptOptions } from "./types.js";
 import { createDefaultPermissionHandler } from "./permissions.js";
+import { alwaysAskReason } from "../permissions/mode-policy.js";
 import { classifyNextMessage, createRecorder, emitSessionStart, makeTurnId, type TraceRecorder } from "../trace/index.js";
 import { toOpenAIToolDefs } from "../tools/registry.js";
 import type { Mode } from "../mode.js";
@@ -651,7 +652,7 @@ class InternalSession implements AutopilotSession {
         if (ev.kind === "limit_stopped") this.emit({ type: "status", status: "error" });
       },
       askPermission: async (req) => {
-        if (mode === "auto") return "allow";
+        if (mode === "auto" && !alwaysAskReason(req)) return "allow";
         if (mode === "plan") {
           const { isBlockedInPlanMode, isReadOnlyBash } = await import("../mode.js");
           if (req.tool.name === "bash" && typeof req.args.command === "string" && isReadOnlyBash(req.args.command)) {
