@@ -489,6 +489,8 @@ export const PROVIDER_PRESETS: Record<ProviderId, ProviderPreset> = {
     baseUrl: "https://api.edenai.run/v3",
     apiKeyEnv: ["EDENAI_API_KEY"],
     keyRequired: true,
+    keysUrl: "https://app.edenai.run/settings/api-keys",
+    statusUrl: "https://app-edenai.instatus.com/",
     defaultModel: "openai/gpt-latest",
     embedding: null,
     catalog: "openai-models",
