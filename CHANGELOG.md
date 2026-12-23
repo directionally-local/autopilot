@@ -1,5 +1,16 @@
 # Changelog
 
+## [3.41.2](https://github.com/directionally-local/autopilot/compare/v3.41.1...v3.41.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* **security:** always ask for persistent writes, piped downloads and private fetches in every mode (ENG-418) ([#1394](https://github.com/directionally-local/autopilot/issues/1394)) ([153fa09](https://github.com/directionally-local/autopilot/commit/153fa093bef3a97ae910bea05e57e5a5cf933a56))
+* **security:** ask when any resolved address is non-loopback (ENG-418 follow-up) ([#1399](https://github.com/directionally-local/autopilot/issues/1399)) ([e335dba](https://github.com/directionally-local/autopilot/commit/e335dbad40e4810786ad6891886b4b8003bab14c))
+* **security:** bash child env allowlist and env/credential-read guards (ENG-1069) ([#1395](https://github.com/directionally-local/autopilot/issues/1395)) ([d5b1e42](https://github.com/directionally-local/autopilot/commit/d5b1e42a92b8cd921a38042f4ec214b44dc94196))
+* **security:** irreversible-action gate fails closed and reads wrappers (ENG-1070) ([#1398](https://github.com/directionally-local/autopilot/issues/1398)) ([e7cd28c](https://github.com/directionally-local/autopilot/commit/e7cd28ca3b5afa6670ecc0b506b2ec702856abd3))
+* **security:** require Node 26.15.1 in engines and runtime advisory (ENG-761) ([#1392](https://github.com/directionally-local/autopilot/issues/1392)) ([eecb647](https://github.com/directionally-local/autopilot/commit/eecb64746e4694eec5079d67a78cf984c816f892))
+
 ## [3.41.1](https://github.com/directionally-local/autopilot/compare/v3.41.0...v3.41.1) (2026-12-22)
 
 
