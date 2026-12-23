@@ -8,6 +8,7 @@ import { previewCommand } from "../util/command-preview.js";
 import { getUserAgent } from "../util/version.js";
 import { interactiveCommandHint, userShellCommandsEnabled } from "../agent/user-shell.js";
 import { readEnv } from "../util/env.js";
+import { shellChildEnv } from "../util/shell-env.js";
 import { commandReadsSecret } from "../util/secret-guard.js";
 import { JobManager, type JobRecord } from "../jobs/manager.js";
 import { trackHandedOffJob } from "../jobs/handoff.js";
@@ -844,7 +845,7 @@ async function runBash(args: Args, ctx: ToolContext): Promise<ToolOutput> {
       // tree (shell, children, grandchildren) on timeout or abort.
       detached: process.platform !== "win32",
       env: {
-        ...process.env,
+        ...shellChildEnv(process.env),
         ...coauthorEnv,
         ...footer.env,
         GIT_EDITOR: "true",

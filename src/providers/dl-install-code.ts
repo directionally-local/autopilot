@@ -74,6 +74,7 @@ async function signedIn(): Promise<boolean> {
 export async function redeemDlInstallCode(o: { env?: NodeJS.ProcessEnv; fetchImpl?: typeof fetch; resolver?: HostResolver; warnings?: PrivateHttpWarningTracker } = {}): Promise<DlInstallCodeOutcome> {
   const env = o.env ?? process.env;
   const code = env[DL_INSTALL_CODE_ENV]?.trim();
+  delete env[DL_INSTALL_CODE_ENV];
   if (!code || !CODE.test(code)) return { kind: "none" };
   if (await signedIn()) return { kind: "none" };
   const fallback = (line: string): DlInstallCodeOutcome => {

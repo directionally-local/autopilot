@@ -4,6 +4,7 @@ import { mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync,
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { stateDir } from "../util/app-dirs.js";
+import { shellChildEnv } from "../util/shell-env.js";
 
 export type JobStatus = "starting" | "running" | "cancelling" | "completed" | "failed" | "timed_out" | "cancelled" | "unknown";
 export type JobStream = "stdout" | "stderr";
@@ -240,6 +241,7 @@ export class JobManager {
       detached: true,
       stdio: "ignore",
       windowsHide: true,
+      env: shellChildEnv(process.env),
     });
     if (!child.pid) {
       this.db.prepare("UPDATE jobs SET status = 'failed', finished_at = ?, exit_code = 127 WHERE id = ?").run(Date.now(), id);

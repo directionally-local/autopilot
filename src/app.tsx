@@ -26,6 +26,7 @@ import type { ToolSpec } from "./tools/registry.js";
 import { McpManager } from "./mcp/manager.js";
 import { LspManager } from "./lsp/manager.js";
 import { takeHookStartupNotices } from "./hooks/notices.js";
+import { onShellEnvHeldBack, shellEnvNotice } from "./util/shell-env.js";
 import { HooksManager, formatHookFailureNotice } from "./hooks/manager.js";
 import { sanitizeString, appendStoppedToolResults } from "./agent/messages.js";
 import type { ChatMessage, Usage } from "./agent/messages.js";
@@ -428,6 +429,12 @@ function App({
     executorRef.current.setHooks(hooksManagerRef.current);
     return () => executorRef.current.setHooks(null);
   }, []);
+  // One-time notice the first time bash holds credential variables back
+  // (ENG-1069): count only, never values, and names the passthrough setting.
+  useEffect(() => {
+    onShellEnvHeldBack((count) => setEvents((e) => [...e, { kind: "info", key: mkKey(), text: shellEnvNotice(count) }]));
+    return () => onShellEnvHeldBack(undefined);
+  }, [setEvents]);
   // One-time hook notices (legacy kimiflare settings path, 1.29.0 exit-code
   // change). Non-blocking: shown as info lines, recorded so they never repeat.
   useEffect(() => {

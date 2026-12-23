@@ -446,11 +446,29 @@ function segment(src: string, seg: Token[], depth: number, out: SimpleCommand[])
     }
     const wrapper = WRAPPERS[name];
     if (!wrapper) break;
+    const wrapperIndex = i;
     const next = wrapper(words, i + 1);
     if (next === null) return;
     wrappers.push(name);
     if (typeof next === "object") return collect(next.script, depth + 1, out);
     i = next;
+    if (name === "env") {
+      // A bare `env` (options and NAME=value assignments only, no command)
+      // prints the environment, so report the env invocation itself.
+      let k = i;
+      while (k < words.length && ASSIGNMENT.test(words[k]!)) k++;
+      if (k >= words.length) {
+        out.push({
+          argv: words.slice(wrapperIndex),
+          name: "env",
+          text,
+          wrappers: wrappers.slice(0, -1),
+          assignments,
+          redirects,
+        });
+        return;
+      }
+    }
     // `xargs` with nothing after it runs echo.
     if (name === "xargs" && i >= words.length) words.push("echo");
   }
