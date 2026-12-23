@@ -13,18 +13,22 @@ name: Retire kimiflare (one-off)
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   retire:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Setup Node
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "22"
           check-latest: true
@@ -32,7 +36,7 @@ jobs:
 
       # Trusted publishing needs npm >= 11.5.1 (Node 22 ships npm 10).
       - name: Update npm
-        run: npm install -g npm@latest
+        run: npm install -g npm@11.21.3
 
       - name: Require autopilot-ai on npm first
         run: npm view autopilot-ai version
