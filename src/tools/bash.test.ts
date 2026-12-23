@@ -783,3 +783,37 @@ describe("bash foreground→background handoff (#1101)", { concurrency: 1 }, () 
     }
   });
 });
+
+describe("bash child environment", () => {
+  it("does not pass secret environment variables to child processes", { skip: process.platform === "win32" }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "bash-env-"));
+    const saved = {
+      AUTOPILOT_DL_FREE_TOKEN: process.env.AUTOPILOT_DL_FREE_TOKEN,
+      OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY,
+      MY_APP: process.env.MY_APP,
+    };
+    try {
+      process.env.AUTOPILOT_DL_FREE_TOKEN = "dummy-install-token";
+      process.env.OPENROUTER_API_KEY = "dummy-openrouter-key";
+      process.env.MY_APP = "visible";
+      writeFileSync(join(dir, "dump.mjs"), "console.log(JSON.stringify(process.env));\n");
+      const out = await bashTool.run({ command: "node dump.mjs" }, { cwd: dir } as ToolContext);
+      const content = typeof out === "string" ? out : out.content;
+      assert.match(content, /exit=0/);
+      assert.ok(!content.includes("dummy-install-token"), "secret token leaked");
+      assert.ok(!content.includes("dummy-openrouter-key"), "provider key leaked");
+      assert.ok(content.includes('"MY_APP":"visible"'), "non-secret variable missing");
+
+      const hi = await bashTool.run({ command: "echo hi" }, { cwd: dir } as ToolContext);
+      assert.match(typeof hi === "string" ? hi : hi.content, /hi/);
+      const status = await bashTool.run({ command: "git status" }, { cwd: dir } as ToolContext);
+      assert.match(typeof status === "string" ? status : status.content, /exit=/);
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

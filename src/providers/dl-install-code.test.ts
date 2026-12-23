@@ -4,6 +4,7 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { configPath } from "../config.js";
 import {
+  DL_INSTALL_CODE_ENV,
   dlInstallOption,
   INSTALL_CODE_FAILED_LINE,
   INSTALL_CODE_USED_LINE,
@@ -93,6 +94,30 @@ describe("dl.new's install code", () => {
     assert.equal((await redeemDlInstallCode({ env: env(), fetchImpl: fakeFetch(200, tokens(), calls) })).kind, "none");
     assert.equal(calls.length, 0);
     assert.equal((await saved()).providers?.["directionally-local"]?.refreshToken, "old-rt");
+  });
+
+  it("deletes DL_INSTALL_CODE from the environment after reading it", async () => {
+    const calls: Call[] = [];
+    const successEnv = env();
+    const ok = await redeemDlInstallCode({ env: successEnv, fetchImpl: fakeFetch(200, tokens(), calls) });
+    assert.equal(ok.kind, "signed-in");
+    assert.equal(DL_INSTALL_CODE_ENV in successEnv, false);
+    assert.deepEqual(calls[0]!.body, { code: CODE });
+    await rm(configPath(), { force: true });
+
+    const fallbackCalls: Call[] = [];
+    const usedEnv = env();
+    const used = await redeemDlInstallCode({
+      env: usedEnv,
+      fetchImpl: fakeFetch(400, { error: { code: "invalid_install_code", message: "used" } }, fallbackCalls),
+    });
+    assert.equal(used.kind, "fallback");
+    assert.equal(DL_INSTALL_CODE_ENV in usedEnv, false);
+    assert.deepEqual(fallbackCalls[0]!.body, { code: CODE });
+
+    const malformed = env({ DL_INSTALL_CODE: "not a code" });
+    assert.equal((await redeemDlInstallCode({ env: malformed })).kind, "none");
+    assert.equal(DL_INSTALL_CODE_ENV in malformed, false);
   });
 });
 

@@ -112,4 +112,15 @@ describe("simpleCommands", () => {
   it("knows wrappers that run nothing", () => {
     for (const c of ["command -v npm", "ionice -p 123", "taskset -p 0x3 123", "chrt -p 10 123", "flock 9"]) assert.deepStrictEqual(argvs(c), [], c);
   });
+
+  it("reports a bare env invocation as the env command", () => {
+    for (const c of ["env", "env -0", "env | grep PATH", "env FOO=1"]) {
+      const cmds = simpleCommands(c);
+      assert.ok(
+        cmds.some((s) => s.name === "env" && s.argv[0] === "env"),
+        `${c} → ${JSON.stringify(cmds.map((s) => s.argv))}`,
+      );
+    }
+    assert.deepStrictEqual(argvs("env FOO=1 npm test"), ["npm test"]);
+  });
 });

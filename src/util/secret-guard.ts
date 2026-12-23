@@ -20,9 +20,13 @@ import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { findLikelyProviderSecret } from "../secrets.js";
 import { sensitivePathReason, sensitiveSearchRootReason } from "./sensitive-paths.js";
+import { simpleCommands } from "../permissions/shell-commands.js";
+import { isSecretEnvName } from "./shell-env.js";
 
 export const SECRET_READ_MESSAGE = "That file holds credentials; Autopilot doesn't read it.";
 export const SECRET_SEND_MESSAGE = "That request carries a credential; Autopilot doesn't send secrets.";
+export const SECRET_ENV_MESSAGE = "That command reads credentials from the environment; Autopilot doesn't run it.";
+export const CREDENTIAL_STORE_MESSAGE = "That would save git credentials in plain text; Autopilot doesn't run it.";
 
 const PROC_ENVIRON = /^\/proc\/[^/]+(\/task\/[^/]+)?\/environ$/;
 
@@ -191,13 +195,186 @@ function literalPrefix(token: string): string {
   return index === -1 ? token : token.slice(0, index);
 }
 
+const VAR_REF = /\$\{?([A-Za-z_][A-Za-z0-9_]*)/g;
+
+function secretVarRefusal(text: string): boolean {
+  for (const match of text.matchAll(VAR_REF)) {
+    const name = match[1];
+    if (name && isSecretEnvName(name)) return true;
+  }
+  return false;
+}
+
+function printenvRefused(argv: string[]): boolean {
+  const args = argv.slice(1);
+  const positional = args.filter((a) => !a.startsWith("-"));
+  if (positional.length === 0) return true;
+  return args.some((a) => isSecretEnvName(a));
+}
+
+function exportPrintsVars(argv: string[]): boolean {
+  const args = argv.slice(1);
+  return args.length === 0 || args.every((a) => a === "-p" || a === "--");
+}
+
+function declarePrintsVars(argv: string[]): boolean {
+  const args = argv.slice(1);
+  return (
+    args.length > 0 &&
+    args.every((a) => a.startsWith("-") || a.startsWith("+")) &&
+    args.some((a) => a.includes("p") || a.includes("x"))
+  );
+}
+
+function uploadPath(raw: string): string | null {
+  const path = raw.trim();
+  if (!path || path === "-") return null;
+  if (path.includes("$") && !path.includes("$HOME") && !path.includes("${HOME}")) return null;
+  return path;
+}
+
+function formUploadPath(value: string): string | null {
+  const clean = value.replace(/;(?:type|filename)=.*$/i, "");
+  const eq = clean.indexOf("=");
+  if (eq < 0) return null;
+  const spec = clean.slice(eq + 1);
+  if (spec.startsWith("@") || spec.startsWith("<")) return uploadPath(spec.slice(1));
+  return null;
+}
+
+function curlUploadPaths(argv: string[]): string[] {
+  const paths: string[] = [];
+  const push = (p: string | null) => {
+    if (p) paths.push(p);
+  };
+  const dataOptions = new Set(["-d", "--data", "--data-binary", "--data-urlencode", "--json"]);
+  for (let i = 1; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (a === "-T" || a === "--upload-file") {
+      push(uploadPath(argv[++i] ?? ""));
+    } else if (a.startsWith("--upload-file=")) {
+      push(uploadPath(a.slice("--upload-file=".length)));
+    } else if (a.startsWith("-T") && a.length > 2) {
+      push(uploadPath(a.slice(2)));
+    } else if (dataOptions.has(a)) {
+      const v = argv[++i] ?? "";
+      if (v.startsWith("@")) push(uploadPath(v.slice(1)));
+    } else if (/^--(?:data|data-binary|data-urlencode|json)=/.test(a)) {
+      const v = a.slice(a.indexOf("=") + 1);
+      if (v.startsWith("@")) push(uploadPath(v.slice(1)));
+    } else if (a === "-F" || a === "--form") {
+      push(formUploadPath(argv[++i] ?? ""));
+    } else if (a.startsWith("--form=")) {
+      push(formUploadPath(a.slice("--form=".length)));
+    } else if (a.startsWith("-d") && a.length > 2) {
+      const v = a.slice(2);
+      if (v.startsWith("@")) push(uploadPath(v.slice(1)));
+    } else if (a.startsWith("-F") && a.length > 2) {
+      push(formUploadPath(a.slice(2)));
+    }
+  }
+  return paths;
+}
+
+function wgetUploadPaths(argv: string[]): string[] {
+  const paths: string[] = [];
+  for (let i = 1; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (a === "--post-file" || a === "--body-file") {
+      const p = uploadPath(argv[++i] ?? "");
+      if (p) paths.push(p);
+    } else if (a.startsWith("--post-file=") || a.startsWith("--body-file=")) {
+      const p = uploadPath(a.slice(a.indexOf("=") + 1));
+      if (p) paths.push(p);
+    }
+  }
+  return paths;
+}
+
+const GIT_GLOBAL_WITH_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"]);
+const GIT_CONFIG_READ_ONLY = new Set([
+  "--get", "--get-all", "--get-regexp", "--unset", "--unset-all", "--list", "-l", "--edit", "-e",
+  "--remove-section", "--rename-section", "--get-color", "--get-colorbool",
+]);
+const GIT_CONFIG_WITH_VALUE = new Set(["--file", "-f", "--type", "--default", "--comment", "--blob", "--url"]);
+
+function gitConfigPositionals(argv: string[]): string[] | null {
+  let i = 1;
+  while (i < argv.length) {
+    const a = argv[i]!;
+    if (GIT_GLOBAL_WITH_VALUE.has(a)) {
+      i += 2;
+      continue;
+    }
+    if (a.startsWith("-")) {
+      i++;
+      continue;
+    }
+    break;
+  }
+  if (argv[i] !== "config") return null;
+  const args = argv.slice(i + 1);
+  if (args.some((a) => GIT_CONFIG_READ_ONLY.has(a))) return null;
+  const positionals: string[] = [];
+  for (let k = 0; k < args.length; k++) {
+    const a = args[k]!;
+    if (GIT_CONFIG_WITH_VALUE.has(a)) {
+      k++;
+      continue;
+    }
+    if (a.startsWith("-")) continue;
+    positionals.push(a);
+  }
+  return positionals;
+}
+
+function setsCredentialStore(argv: string[]): boolean {
+  const positionals = gitConfigPositionals(argv);
+  if (!positionals || positionals.length === 0) return false;
+  let key = positionals[0]!;
+  let value = positionals[1];
+  const eq = key.indexOf("=");
+  if (eq >= 0) {
+    if (value === undefined) value = key.slice(eq + 1);
+    key = key.slice(0, eq);
+  }
+  if (value === undefined) return false;
+  if (!/^credential\.(?:.+\.)?helper$/i.test(key)) return false;
+  return value.trim().startsWith("store");
+}
+
 /**
  * Why a shell command is refused, or null. Tokenises on whitespace and shell
  * metacharacters, expands a leading ~ or $HOME, and checks every path-shaped
  * token (and the literal prefix of a glob) with secretReadRefusal. A leading
  * `--` is stripped so `cat -- ~/.ssh/id_ed25519` is caught.
+ *
+ * Also refuses commands that read credentials from the environment, upload a
+ * credentials file with curl/wget, or store git credentials in plain text.
  */
 export function commandReadsSecret(command: string, cwd: string): string | null {
+  for (const cmd of simpleCommands(command)) {
+    const name = cmd.name;
+    if (name === "env") return SECRET_ENV_MESSAGE;
+    if (name === "printenv" && printenvRefused(cmd.argv)) return SECRET_ENV_MESSAGE;
+    if (name === "set" && cmd.argv.length === 1) return SECRET_ENV_MESSAGE;
+    if (name === "export" && exportPrintsVars(cmd.argv)) return SECRET_ENV_MESSAGE;
+    if ((name === "declare" || name === "typeset") && declarePrintsVars(cmd.argv)) return SECRET_ENV_MESSAGE;
+    for (const text of [
+      ...cmd.argv,
+      ...cmd.assignments,
+      ...cmd.redirects.flatMap((r) => (r.body !== undefined ? [r.target, r.body] : [r.target])),
+    ]) {
+      if (secretVarRefusal(text)) return SECRET_ENV_MESSAGE;
+    }
+    if (name === "curl" || name === "wget") {
+      const paths = name === "curl" ? curlUploadPaths(cmd.argv) : wgetUploadPaths(cmd.argv);
+      for (const path of paths) {
+        if (secretReadRefusal(resolve(cwd, expandHome(path)), cwd)) return SECRET_SEND_MESSAGE;
+      }
+    }
+    if (name === "git" && setsCredentialStore(cmd.argv)) return CREDENTIAL_STORE_MESSAGE;
+  }
   for (const raw of command.split(TOKEN_SPLIT)) {
     if (!raw) continue;
     const token = raw.startsWith("--") ? raw.slice(2) : raw;
