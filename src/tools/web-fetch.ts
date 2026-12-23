@@ -22,7 +22,7 @@ const MAX_REDIRECTS = 5;
 export const webFetchTool: ToolSpec<Args> = {
   name: "web_fetch",
   description:
-    "Fetch a URL over HTTPS and return its content. HTML pages are converted to markdown. Large pages are reduced to a summary by default; use expand_artifact to retrieve the full content. Fetching a local or private network address (localhost, 127.0.0.1, 10.x, 169.254.x, ...) asks the user first.",
+    "Fetch a URL over HTTPS and return its content. HTML pages are converted to markdown. Large pages are reduced to a summary by default; use expand_artifact to retrieve the full content. Fetching a private network, link-local or cloud metadata address asks the user first; localhost/loopback is allowed from auto mode.",
   parameters: {
     type: "object",
     properties: {

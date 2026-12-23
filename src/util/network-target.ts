@@ -176,6 +176,11 @@ export async function resolveNetworkTarget(url: string | URL, toolName = "web_fe
   };
 }
 
+/** True when the target's first non-public address is loopback (127.0.0.0/8, ::1, localhost names). */
+export function isLoopbackTarget(target: NetworkTarget): boolean {
+  return target.nonPublic?.class === "loopback";
+}
+
 /** Human-readable description of a non-public target, for reasons and errors. */
 export function describeNonPublic(target: NetworkTarget): string | null {
   const hit = target.nonPublic;
@@ -198,6 +203,23 @@ export async function networkTargetReason(url: unknown, toolName: string): Promi
   }
   const described = describeNonPublic(await resolveNetworkTarget(parsed, toolName));
   return described ? `fetches ${described}` : null;
+}
+
+/**
+ * Like networkTargetReason, but null for loopback targets (localhost, 127/8,
+ * ::1): those are allowed from auto mode. Private, link-local, metadata and
+ * other non-public targets still return a reason.
+ */
+export async function nonLoopbackNetworkReason(url: unknown, toolName: string): Promise<string | null> {
+  let parsed: URL;
+  try {
+    parsed = parseWebUrl(url, toolName);
+  } catch {
+    return null;
+  }
+  const target = await resolveNetworkTarget(parsed, toolName);
+  if (!target.nonPublic || isLoopbackTarget(target)) return null;
+  return `fetches ${describeNonPublic(target)}`;
 }
 
 /** The unit a network permission is approved for: the URL's host:port. */

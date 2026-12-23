@@ -12,7 +12,7 @@ import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { simpleCommands, type SimpleCommand } from "./shell-commands.js";
 import { sensitiveWritePathReason } from "../util/sensitive-paths.js";
-import { describeNonPublic, resolveNetworkTarget } from "../util/network-target.js";
+import { describeNonPublic, isLoopbackTarget, resolveNetworkTarget } from "../util/network-target.js";
 
 const SHELL_INTERPRETERS = new Set([
   "sh", "bash", "zsh", "dash", "ksh", "fish",
@@ -270,7 +270,10 @@ export async function bashSensitiveReason(command: string, cwd: string): Promise
       for (const candidate of candidates) {
         try {
           const t = await resolveNetworkTarget(candidate, "bash");
-          if (t.nonPublic) return `fetches ${describeNonPublic(t)}`;
+          if (t.nonPublic) {
+            if (isLoopbackTarget(t)) continue;
+            return `fetches ${describeNonPublic(t)}`;
+          }
         } catch {
           // Not a parseable URL: nothing to classify.
         }

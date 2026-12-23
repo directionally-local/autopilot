@@ -314,7 +314,7 @@ describe("always-ask calls ask in every mode", () => {
       { kind: "prompt" },
     );
     assert.deepEqual(
-      decidePermission(webFetch("http://localhost:3000", "fetches a local or private network address (localhost → 127.0.0.1, loopback)"), "auto"),
+      decidePermission(webFetch("http://192.168.1.10:3000", "fetches a local or private network address (192.168.1.10, private)"), "auto"),
       { kind: "prompt" },
     );
     assert.deepEqual(
@@ -341,7 +341,7 @@ describe("always-ask calls ask in every mode", () => {
     assert.equal(d.decision.decision, "deny");
     assert.equal(d.reason, "always_ask");
     const w = await decideHeadlessPermission(
-      webFetch("http://localhost:3000", "fetches a local or private network address (localhost → 127.0.0.1, loopback)"),
+      webFetch("http://192.168.1.10:3000", "fetches a local or private network address (192.168.1.10, private)"),
       opts(),
     );
     assert.equal(w.decision.decision, "deny");
@@ -357,8 +357,8 @@ describe("always-ask calls ask in every mode", () => {
     const broad = await decideHeadlessPermission(req, opts({ rules: { bash: { "**": "allow" } } }));
     assert.equal(broad.decision.decision, "deny");
     assert.equal(broad.reason, "always_ask");
-    const web = webFetch("http://localhost:3000", "fetches a local or private network address (localhost → 127.0.0.1, loopback)");
-    const webExact = await decideHeadlessPermission(web, opts({ rules: { web_fetch: { "http://localhost:3000": "allow" } } }));
+    const web = webFetch("http://192.168.1.10:3000", "fetches a local or private network address (192.168.1.10, private)");
+    const webExact = await decideHeadlessPermission(web, opts({ rules: { web_fetch: { "http://192.168.1.10:3000": "allow" } } }));
     assert.equal(webExact.decision.decision, "allow");
     assert.equal(webExact.reason, "config_rule");
     const webBroad = await decideHeadlessPermission(web, opts({ rules: { web_fetch: { "**": "allow" } } }));
@@ -367,6 +367,24 @@ describe("always-ask calls ask in every mode", () => {
     const allowed = await decideHeadlessPermission(req, opts({ allowAll: true }));
     assert.equal(allowed.decision.decision, "allow");
     assert.equal(allowed.reason, "allow_all");
+  });
+
+  it("loopback web_fetch and bash fetches are allowed from auto mode", async () => {
+    assert.deepEqual(
+      decidePermission(webFetch("http://localhost:3000", "fetches a local or private network address (localhost, loopback)"), "auto"),
+      { kind: "resolve", decision: { decision: "allow", scope: "once" } },
+    );
+    const w = await decideHeadlessPermission(
+      webFetch("http://localhost:3000", "fetches a local or private network address (localhost, loopback)"),
+      opts(),
+    );
+    assert.equal(w.decision.decision, "allow");
+    assert.equal(w.reason, "mode");
+    const reason = await bashTool.permissionReason!({ command: "curl localhost:3000" }, { cwd: T } as never);
+    assert.equal(reason, null);
+    const b = await decideHeadlessPermission(bash("curl localhost:3000", { sensitiveReason: reason ?? undefined }), opts());
+    assert.equal(b.decision.decision, "allow");
+    assert.equal(b.reason, "mode");
   });
 });
 

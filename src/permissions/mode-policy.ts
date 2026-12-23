@@ -45,11 +45,34 @@ export interface DecidePermissionOptions {
 }
 
 /**
+ * True when `url` names a loopback host literally: localhost, *.localhost,
+ * 127.x.x.x, ::1 (including the expanded and IPv4-mapped spellings). A name
+ * that merely resolves to loopback (mysite.local) is not matched; it stays
+ * conservative and asks.
+ */
+export function isLoopbackUrl(url: unknown): boolean {
+  let hostname: string;
+  try {
+    hostname = new URL(String(url)).hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  } catch {
+    return false;
+  }
+  if (hostname === "localhost" || hostname.endsWith(".localhost")) return true;
+  if (hostname === "::1" || hostname === "0:0:0:0:0:0:0:1") return true;
+  if (/^127(\.\d{1,3}){3}$/.test(hostname)) return true;
+  // IPv4-mapped loopback, dotted or as WHATWG URL normalizes it (::ffff:7f00:1).
+  if (/^::ffff:127(\.\d{1,3}){3}$/.test(hostname)) return true;
+  if (/^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(hostname)) return true;
+  return false;
+}
+
+/**
  * The reason a call must ask the user in every mode (auto included), or null
  * when auto mode may approve it. Writes to persistent/credential locations,
  * downloads piped into a shell and private-network fetches always ask; any
  * other sensitive bash call asks too, while a plain "reads ..." reason stays
- * as it was.
+ * as it was. A web_fetch/browser_fetch to a loopback literal or localhost name
+ * is allowed from auto mode.
  */
 export function alwaysAskReason(req: PermissionRequest): string | null {
   if (!req.sensitiveReason) return null;
@@ -58,6 +81,13 @@ export function alwaysAskReason(req: PermissionRequest): string | null {
     req.sensitiveReason.startsWith("fetches ") ||
     req.sensitiveReason.startsWith("pipes ")
   ) {
+    if (
+      req.sensitiveReason.startsWith("fetches ") &&
+      (req.tool.name === "web_fetch" || req.tool.name === "browser_fetch") &&
+      isLoopbackUrl(req.args.url)
+    ) {
+      return null;
+    }
     return req.sensitiveReason;
   }
   if (req.tool.name === "bash") return req.sensitiveReason;
