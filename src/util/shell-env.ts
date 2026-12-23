@@ -2,9 +2,13 @@
  * Environment passed to bash children.
  *
  * Ordinary shell variables and the user's non-secret variables are passed.
- * Credential-looking names (Autopilot/dl internals, provider keys, install
- * code, *_TOKEN, *_KEY, *_SECRET, passwords) are never passed unless the user
- * opts in per variable with AUTOPILOT_SHELL_ENV_PASSTHROUGH.
+ * Variables whose name carries a secret word (TOKEN, KEY, SECRET, PASSWORD,
+ * PASSPHRASE, CREDENTIAL/CREDENTIALS, as a whole word), the exact names
+ * GH_TOKEN / GH_PAT / GH_ENTERPRISE_TOKEN / PGPASSWORD and Autopilot's own
+ * install code are never passed unless the user opts in per variable with
+ * AUTOPILOT_SHELL_ENV_PASSTHROUGH. Variables like AWS_PROFILE, KUBECONFIG,
+ * GITHUB_ACTIONS and NPM_CONFIG_REGISTRY are ordinary settings and pass
+ * through unchanged.
  */
 import { readEnv } from "./env.js";
 
@@ -23,29 +27,54 @@ export const SHELL_ENV_ALLOW: ReadonlySet<string> = new Set([
   "COMPUTERNAME", "WINDIR", "windir", "PUBLIC", "SESSIONNAME",
 ]);
 
-const SECRET_PREFIXES = [
-  "AUTOPILOT_", "KIMIFLARE_", "DL_", "CLAUDE_", "CLAUDE_CODE_", "OPENAI_", "ANTHROPIC_",
-  "OPENROUTER_", "REQUESTY_", "GEMINI_", "GOOGLE_APPLICATION_", "AZURE_", "AWS_", "CLOUDFLARE_",
-  "CF_API_", "GITHUB_", "GITLAB_", "STRIPE_", "SLACK_", "LINEAR_", "RESEND_", "HOTCELL_",
-  "KIMI_", "CHATGPT_", "HCLOUD_", "HETZNER_", "NPM_CONFIG_", "DOCKER_AUTH_", "SSH_PRIVATE_",
-];
-
-const SECRET_EXACT = new Set(["GH_TOKEN", "GH_PAT", "GH_ENTERPRISE_TOKEN", "KUBECONFIG"]);
+/** Credential names without a secret word of their own; the whole name has to be listed. */
+const SECRET_EXACT = new Set([
+  "GH_TOKEN", "GH_PAT", "GH_ENTERPRISE_TOKEN",
+  "PGPASSWORD",
+]);
 
 const SECRET_WORDS = new Set([
-  "TOKEN", "TOKENS", "KEY", "KEYS", "APIKEY", "SECRET", "SECRETS", "PASSWORD", "PASSWD", "PASS",
-  "PASSPHRASE", "CREDENTIAL", "CREDENTIALS",
+  "TOKEN", "KEY", "SECRET", "PASSWORD", "PASSPHRASE", "CREDENTIAL", "CREDENTIALS",
 ]);
+
+/** The words of an env var name: split on `_`/`-`/other punctuation and camelCase. */
+function envWords(name: string): string[] {
+  return name
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .split(/[^A-Za-z0-9]+/)
+    .filter(Boolean)
+    .map((word) => word.toUpperCase());
+}
 
 /** True when an environment variable name looks like it carries a credential. */
 export function isSecretEnvName(name: string): boolean {
   if (SHELL_ENV_ALLOW.has(name) || name.startsWith("LC_")) return false;
-  if (SECRET_PREFIXES.some((prefix) => name.startsWith(prefix))) return true;
   if (SECRET_EXACT.has(name)) return true;
-  const upper = name.toUpperCase();
-  const words = upper.split("_");
-  if (words.some((word) => SECRET_WORDS.has(word))) return true;
-  return [...SECRET_WORDS].some((word) => upper.endsWith(word));
+  // dl.new's one-time install code and Autopilot's own token variables.
+  if (name === "DL_INSTALL_CODE" || name === "AUTOPILOT_DL_FREE_TOKEN" || name === "KIMIFLARE_DL_FREE_TOKEN") return true;
+  // Whole words only: BYPASS and COMPASS contain PASS but are not credentials,
+  // and GITHUB_ACTIONS / KUBECONFIG / AWS_PROFILE are ordinary settings.
+  return envWords(name).some((word) => SECRET_WORDS.has(word));
+}
+
+/** One-time notice shown the first time shellChildEnv holds credential variables back. */
+export function shellEnvNotice(count: number): string {
+  return `held back ${count} credential variables from shell commands; pass one through with AUTOPILOT_SHELL_ENV_PASSTHROUGH=NAME`;
+}
+
+type HeldBackListener = (count: number) => void;
+let heldBackListener: HeldBackListener | undefined;
+let heldBackNotified = false;
+
+/** Register where the one-time "held back" notice is shown (TUI info line, stderr, …). */
+export function onShellEnvHeldBack(fn: HeldBackListener | undefined): void {
+  heldBackListener = fn;
+}
+
+/** Test hook: forget that the notice was shown. */
+export function resetShellEnvNoticeForTesting(): void {
+  heldBackNotified = false;
+  heldBackListener = undefined;
 }
 
 /** Per-variable opt-in names from AUTOPILOT_SHELL_ENV_PASSTHROUGH (comma/whitespace separated). */
@@ -65,9 +94,16 @@ export function shellChildEnv(
 ): Record<string, string> {
   const passthrough = new Set(opts.passthrough ?? shellEnvPassthrough(env));
   const out: Record<string, string> = {};
+  let heldBack = 0;
   for (const [key, value] of Object.entries(env)) {
     if (value === undefined) continue;
     if (passthrough.has(key) || !isSecretEnvName(key)) out[key] = value;
+    else heldBack++;
+  }
+  if (heldBack > 0 && !heldBackNotified) {
+    heldBackNotified = true;
+    if (heldBackListener) heldBackListener(heldBack);
+    else process.stderr.write(`${shellEnvNotice(heldBack)}\n`);
   }
   return out;
 }

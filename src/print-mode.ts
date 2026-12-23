@@ -8,6 +8,7 @@
 import { readFile } from "node:fs/promises";
 import { resolve, basename } from "node:path";
 import { getHerdrReporter } from "./util/herdr.js";
+import { onShellEnvHeldBack, shellEnvNotice } from "./util/shell-env.js";
 import { runAgentTurn, BudgetExhaustedError, AgentLoopError } from "./agent/loop.js";
 import type { AgentCallbacks } from "./agent/loop.js";
 import { llmAuthFromConfig } from "./agent/llm-auth.js";
@@ -210,6 +211,8 @@ export async function runPrintMode(opts: PrintModeOpts): Promise<void> {
   const hooks = new HooksManager(cwd);
   const { takeHookStartupNotices } = await import("./hooks/notices.js");
   for (const notice of await takeHookStartupNotices(cwd)) process.stderr.write(`${notice}\n`);
+  // ENG-1069: one-time notice the first time bash holds credential variables back.
+  onShellEnvHeldBack((count) => process.stderr.write(`autopilot: ${shellEnvNotice(count)}\n`));
 
   // Resolve session
   const { sessionFile, isNew } = await resolveSession(opts);
