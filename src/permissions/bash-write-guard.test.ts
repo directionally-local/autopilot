@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bashSensitiveReason } from "./bash-write-guard.js";
+import { setLookupForTests } from "../util/network-target.js";
 
 let cwd: string;
 before(() => {
@@ -42,6 +43,20 @@ describe("bashSensitiveReason", () => {
       "curl http://192.168.1.1/x",
     ]) {
       assert.ok(await bashSensitiveReason(command, cwd), command);
+    }
+  });
+
+  it("flags a name resolving to loopback plus metadata, allows loopback-only names", async () => {
+    const answers: Record<string, string[]> = {
+      "mixed-loopback.test": ["127.0.0.1", "169.254.169.254"],
+      "only-loopback.test": ["127.0.0.1"],
+    };
+    setLookupForTests(async (name) => answers[name] ?? []);
+    try {
+      assert.ok(await bashSensitiveReason("curl http://mixed-loopback.test/", cwd));
+      assert.strictEqual(await bashSensitiveReason("curl http://only-loopback.test:3000/", cwd), null);
+    } finally {
+      setLookupForTests(null);
     }
   });
 
