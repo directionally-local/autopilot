@@ -23,14 +23,21 @@
  *  5. Reads and writes of credentials (util/sensitive-paths.ts: ~/.ssh,
  *     ~/.aws, Autopilot's config, .env files, /proc/<pid>/environ, …) are
  *     denied unless a config "allow" rule names that exact path. Interactive
- *     auto mode approves them because a person watches the session; print
+ *     auto mode approves reads because a person watches the session; print
  *     mode runs unwatched, where a prompt injection could read a key and send
  *     it out with web_fetch, or write ~/.ssh/authorized_keys and keep access.
  *     Broad allow rules and PermissionRequest hooks don't approve them.
- *     Bash commands are not covered: a command that writes a credentials
- *     path (`echo … >> ~/.ssh/authorized_keys`) isn't recognised yet.
- *  6. A PermissionRequest hook may approve or deny.
- *  7. Interactive mode's own answer: approved unless it would ask a person
+ *  6. Calls that ask in every mode (permissions/mode-policy.ts
+ *     alwaysAskReason): writes to persistent/credential locations (shell
+ *     startup files, git hooks, cron/launchd/systemd units, autostart entries,
+ *     Autopilot's config, credentials) including bash redirection/tee/cp/mv/
+ *     ln/sed -i/dd, downloads piped into a shell (curl|wget | sh), and
+ *     private-network or cloud-metadata fetches are denied unless a config
+ *     "allow" rule names that exact command, path or URL. Broad allow rules
+ *     and PermissionRequest hooks don't approve them; --dangerously-allow-all
+ *     does, as for credentials.
+ *  7. A PermissionRequest hook may approve or deny.
+ *  8. Interactive mode's own answer: approved unless it would ask a person
  *     (an "ask" rule, a PreToolUse hook answering "ask", or `edit` mode's
  *     prompt), which is denied.
  */
@@ -43,7 +50,7 @@ import { matchPermissionRule } from "../permissions-evaluator.js";
 import { permissionFromHook, toPermissionResult, type PermissionDecisionResult, type PermissionRequest } from "../tools/executor.js";
 import { unattendedDestructiveDecision } from "./guardrails.js";
 import { gitWriteAction } from "./git-write.js";
-import { AUTO_ALLOW, decidePermission } from "./mode-policy.js";
+import { AUTO_ALLOW, alwaysAskReason, decidePermission } from "./mode-policy.js";
 
 export interface HeadlessPermissionOptions {
   /** --dangerously-allow-all */
@@ -58,7 +65,7 @@ export interface HeadlessPermissionOptions {
 }
 
 /** Why a call was decided the way it was. */
-export type HeadlessDecisionReason = "irreversible" | "git_write" | "allow_all" | "config_rule" | "credentials" | "hook" | "mode" | "no_one_to_ask";
+export type HeadlessDecisionReason = "irreversible" | "git_write" | "allow_all" | "config_rule" | "credentials" | "always_ask" | "hook" | "mode" | "no_one_to_ask";
 
 export interface HeadlessDecision {
   decision: PermissionDecisionResult;
@@ -112,6 +119,42 @@ function exactPathRuleAllows(toolName: string, target: string, rules: Record<str
   );
 }
 
+/**
+ * True when a config "allow" rule names exactly this always-ask call: the
+ * exact bash command, the raw or resolved path/output, or the raw URL.
+ */
+function exactAlwaysAskRuleAllows(
+  req: PermissionRequest,
+  rules: Record<string, PermissionRules> | undefined,
+  cwd: string,
+): boolean {
+  const toolRules = rules?.[req.tool.name];
+  if (!toolRules) return false;
+  const allowed = new Set(
+    Object.entries(toolRules)
+      .filter(([, rule]) => (rule as PermissionRule) === "allow")
+      .map(([pattern]) => pattern.trim().replace(/\s+/g, " ")),
+  );
+  if (allowed.size === 0) return false;
+  const candidates: string[] = [];
+  const { args } = req;
+  if (req.tool.name === "bash" && typeof args.command === "string") {
+    candidates.push(args.command.trim().replace(/\s+/g, " "));
+  }
+  if (typeof args.path === "string") {
+    candidates.push(args.path);
+    candidates.push(resolve(cwd, expandHome(args.path)));
+  }
+  if (req.tool.name === "changelog_image" && typeof args.output === "string") {
+    candidates.push(args.output);
+    candidates.push(resolve(cwd, expandHome(args.output)));
+  }
+  if ((req.tool.name === "web_fetch" || req.tool.name === "browser_fetch") && typeof args.url === "string") {
+    candidates.push(args.url);
+  }
+  return candidates.some((c) => allowed.has(c));
+}
+
 export async function decideHeadlessPermission(req: PermissionRequest, opts: HeadlessPermissionOptions): Promise<HeadlessDecision> {
   const { tool, args } = req;
   const shown = `${tool.name}(${JSON.stringify(args)})`;
@@ -157,6 +200,16 @@ export async function decideHeadlessPermission(req: PermissionRequest, opts: Hea
       decision: deny(`Permission denied: this ${req.sensitiveReason}, and print mode ${verb} credentials only when a config rule names the exact path. ${HEADLESS_DENIAL_ADVICE}`),
       reason: "credentials",
       notice: `[permission denied: ${shown} ${req.sensitiveReason}. Print mode doesn't ${credentials.access} credentials without a config.json rule naming the exact path, e.g. "permissions": { ${JSON.stringify(tool.name)}: { ${JSON.stringify(credentials.path)}: "allow" } }, or --dangerously-allow-all]`,
+    };
+  }
+
+  const forced = alwaysAskReason(req);
+  if (forced !== null) {
+    if (exactAlwaysAskRuleAllows(req, opts.rules, opts.cwd)) return { decision: AUTO_ALLOW, reason: "config_rule" };
+    return {
+      decision: deny(`Permission denied: this call ${forced}, and print mode asks a person about it in every mode (auto included). ${HEADLESS_DENIAL_ADVICE}`),
+      reason: "always_ask",
+      notice: `[permission denied: ${shown} — ${forced}. Print mode asks a person about this in every mode (auto included); allow exactly this with a config.json rule or --dangerously-allow-all]`,
     };
   }
 

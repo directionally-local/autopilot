@@ -13,6 +13,7 @@ import { JobManager, type JobRecord } from "../jobs/manager.js";
 import { trackHandedOffJob } from "../jobs/handoff.js";
 import { collectGitInvocations, scopeKey, type ShellScope } from "./shell-commands.js";
 import { simpleCommands } from "../permissions/shell-commands.js";
+import { bashSensitiveReason } from "../permissions/bash-write-guard.js";
 
 interface Args {
   command: string;
@@ -124,6 +125,7 @@ export const bashTool: ToolSpec<Args> = {
     additionalProperties: false,
   },
   needsPermission: true,
+  permissionReason: (args, ctx) => bashSensitiveReason(String(args.command ?? ""), ctx.cwd),
   render: (args) => ({ title: formatBashTitle(String(args.command ?? "")) }),
   run: (args, ctx) => runBash(args, ctx),
 };

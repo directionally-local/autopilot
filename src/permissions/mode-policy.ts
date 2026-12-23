@@ -2,6 +2,10 @@
  * What each permission mode decides on its own, before anyone is asked.
  * Shared by the interactive TUI (ui/use-permission-controller.ts) and print
  * mode (permissions/headless-policy.ts), so both follow one policy.
+ *
+ * Auto approves ordinary calls without asking, but calls that write
+ * persistent/credential locations, pipe a download into a shell, or fetch
+ * private-network addresses ask in every mode (auto included).
  */
 
 import type { PermissionDecision, PermissionDecisionResult, PermissionRequest } from "../tools/executor.js";
@@ -40,12 +44,35 @@ export interface DecidePermissionOptions {
   cwd?: string;
 }
 
+/**
+ * The reason a call must ask the user in every mode (auto included), or null
+ * when auto mode may approve it. Writes to persistent/credential locations,
+ * downloads piped into a shell and private-network fetches always ask; any
+ * other sensitive bash call asks too, while a plain "reads ..." reason stays
+ * as it was.
+ */
+export function alwaysAskReason(req: PermissionRequest): string | null {
+  if (!req.sensitiveReason) return null;
+  if (
+    req.sensitiveReason.startsWith("writes ") ||
+    req.sensitiveReason.startsWith("fetches ") ||
+    req.sensitiveReason.startsWith("pipes ")
+  ) {
+    return req.sensitiveReason;
+  }
+  if (req.tool.name === "bash") return req.sensitiveReason;
+  return null;
+}
+
 export function decidePermission(
   req: PermissionRequest,
   mode: Mode,
   opts: DecidePermissionOptions = {},
 ): PermissionOutcome {
-  if (mode === "auto") return { kind: "resolve", decision: AUTO_ALLOW };
+  if (mode === "auto") {
+    if (alwaysAskReason(req) !== null) return { kind: "prompt" };
+    return { kind: "resolve", decision: AUTO_ALLOW };
+  }
   if (mode === "plan" && isBlockedInPlanMode(req.tool.name)) {
     if (
       req.tool.name === "bash" &&

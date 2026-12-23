@@ -331,14 +331,9 @@ function App({
   );
   const pendingPromptEditRef = useRef<PendingPromptEdit | null>(null);
 
-  // Plan/edit/auto modes are behind a feature flag (cfg.modesEnabled, off by
-  // default): with it off every session runs in auto and the mode UI is hidden.
+  // cfg.modesEnabled only picks the starting mode (auto by default, edit when on); Shift+Tab and /mode work regardless.
   const modesEnabled = cfg?.modesEnabled === true;
   const [mode, setMode] = useState<Mode>(startMode(initialCfg));
-  useEffect(() => {
-    // Toggling the flag from /settings: off → back to auto; on → start in edit.
-    setMode((m) => (modesEnabled ? (m === "auto" ? "edit" : m) : "auto"));
-  }, [modesEnabled]);
   const [codeMode, setCodeMode] = useState<boolean>(false);
   const [intentTier, setIntentTier] = useState<"light" | "medium" | "heavy" | null>(null);
   const [kimiMdStale, setKimiMdStale] = useState(false);
@@ -2312,9 +2307,7 @@ function App({
       interrupt: () => {
         if (busyRef.current || supervisorRef.current.isRunning) runInterruptTurn(interruptDepsRef.current!);
       },
-      cycleMode: () => {
-        if (modesEnabled) setMode((m) => nextMode(m));
-      },
+      cycleMode: () => setMode((m) => nextMode(m)),
       decidePermission,
       denyWithFeedback: (feedback) => {
         // Same as Ink's PermissionModal "Something else": the feedback rides
