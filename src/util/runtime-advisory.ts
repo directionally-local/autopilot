@@ -7,12 +7,16 @@ import { configPath } from "./app-dirs.js";
  * decoder bundled with Node.js and Bun. Node's fetch() decodes a
  * `Content-Encoding: br` response with it, so a malicious server can run
  * code in the process that fetches from it. web_fetch fetches URLs the model
- * picks, which a prompt injection can point anywhere.
+ * picks, which a prompt injection can point anywhere. Fixed in Node 22.23.4,
+ * 24.22.1 and 26.12.1 and in Bun 1.4.4.
  *
- * Fixed in Node 22.23.4, 24.22.1 and 26.12.1 and in Bun 1.4.4. Node 20 and
- * older, 23 and 25 are end of life and get no fix.
+ * CVE-2026-143945: critical memory corruption in V8's JSON.parse on Node 26.x
+ * up to 26.15.0, fixed in Node 26.15.1. The safe floor for Node 26 is
+ * therefore 26.15.1.
+ *
+ * Node 20 and older, 23 and 25 are end of life and get no fix.
  */
-const NODE_FIXED: Record<number, [number, number]> = { 22: [23, 4], 24: [22, 1], 26: [12, 1] };
+const NODE_FIXED: Record<number, [number, number]> = { 22: [23, 4], 24: [22, 1], 26: [15, 1] };
 const BUN_FIXED: [number, number, number] = [1, 4, 4];
 
 export const ALLOW_VULNERABLE_RUNTIME_ENV = "AUTOPILOT_ALLOW_VULNERABLE_RUNTIME";
@@ -31,8 +35,9 @@ function below(version: number[], fixed: number[]): boolean {
 }
 
 /**
- * Why this runtime is exposed to CVE-2026-111497, or null when it is fixed.
- * Node lines newer than the newest fixed one (27+) are treated as fixed.
+ * Why this runtime is exposed to CVE-2026-111497/CVE-2026-143945, or null
+ * when it is fixed. Node lines newer than the newest fixed one (27+) are
+ * treated as fixed.
  */
 export function brotliRuntimeAdvisory(versions: NodeJS.ProcessVersions = process.versions): string | null {
   const bun = (versions as NodeJS.ProcessVersions & { bun?: string }).bun;
@@ -48,7 +53,10 @@ export function brotliRuntimeAdvisory(versions: NodeJS.ProcessVersions = process
   if (fixed && !below([minor, patch], fixed)) return null;
   const upgrade = fixed
     ? `Upgrade to Node ${major}.${fixed[0]}.${fixed[1]} or later.`
-    : `Node ${major} gets no fix; upgrade to Node 22.23.4, 24.22.1 or 26.12.1 or later.`;
+    : `Node ${major} gets no fix; upgrade to Node 22.23.4, 24.22.1 or 26.15.1 or later.`;
+  if (major === 26) {
+    return `Node ${versions.node} has CVE-2026-143945 (memory corruption in JSON.parse) and CVE-2026-111497 (Brotli decoder, remote code execution via a compressed response). Upgrade to Node 26.15.1 or later.`;
+  }
   return `Node ${versions.node} has the Brotli decoder bug CVE-2026-111497 (remote code execution via a compressed response). ${upgrade}`;
 }
 

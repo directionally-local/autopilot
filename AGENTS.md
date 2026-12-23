@@ -6,7 +6,7 @@
 
 **Autopilot** (autopilot-ai, formerly KimiFlare) is a TypeScript terminal coding agent. OpenRouter with the user's own key is the default provider; users can also choose OpenAI, DeepSeek, Moonshot, Kimi Code, Z.ai, Ollama, LM Studio, Requesty or any OpenAI-compatible endpoint (src/providers/). Do not assume the old Cloudflare AI Gateway / Workers AI architecture still applies.
 
-- Node.js versions supported by `package.json`'s `engines` (`^22.23.4 || ^24.22.1 || >=26.12.1`); TypeScript 5.7; ESM.
+- Node.js versions supported by `package.json`'s `engines` (`^22.23.4 || ^24.22.1 || >=26.15.1`); TypeScript 5.7; ESM.
 - Interactive terminal UI plus one-shot print and JSON-RPC/SDK modes.
 - Main package: autopilot-ai; license: MIT.
 
