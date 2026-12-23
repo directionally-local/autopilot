@@ -370,6 +370,101 @@ describe("git", () => {
   });
 });
 
+describe("irreversible-action gate: wrappers, encodings and fail-closed", () => {
+  it("interpreter code, piped shells, here-documents, $IFS, encodings and hidden wrappers all ask", () => {
+    for (const c of [
+      `python3 -c "import shutil; shutil.rmtree('.')"`,
+      `python3 -c 'import os; os.remove("x")'`,
+      `node -e "require('fs').rmSync('./src',{recursive:true})"`,
+      `perl -e 'unlink glob("*")'`,
+      `perl -ne 'unlink' *.tmp`,
+      `ruby -e 'File.delete("x")'`,
+      `php -r 'unlink("x");'`,
+      `deno eval 'Deno.remove("x")'`,
+      `bash -c "rm -rf ."`,
+      `echo cm0gLXJmIC8= | base64 -d | sh`,
+      `echo cm0gLXJmIC8= | base64 --decode | bash`,
+      `printf '\\x72\\x6d' | sh`,
+      `bash <<< 'rm -rf /'`,
+      "bash <<EOF\nrm -rf .\nEOF",
+      `sh <<'EOF'\nrm -rf .\nEOF`,
+      `rm$IFS-rf$IFS/`,
+      `rm$IFS-rf$IFS./scratch.txt`,
+      `eval "rm -rf ."`,
+      `dd if=/dev/zero of=foo bs=1 count=1`,
+      `dd if=/dev/zero of=/dev/sda`,
+      `rsync -a --delete empty/ ./`,
+      `rsync -a --delete ./src/ ~/`,
+      `git stash drop`,
+      `git stash clear`,
+      `git branch -D main`,
+      `git update-ref -d refs/heads/feature`,
+      `gh pr merge 12 --merge`,
+      `gh api repos/x/y/pulls/1/merge -X PUT`,
+      `docker run --rm alpine rm -rf /`,
+      `docker compose run --rm app sh -c "rm -rf ."`,
+      `find . -exec sh -c 'rm -f {}' \\;`,
+      `find . -exec python3 -c 'import shutil' \\;`,
+      `powershell -Command "Remove-Item -Recurse ."`,
+      `pwsh -c "rm -rf ."`,
+      `pwsh -EncodedCommand SQBFAFgA`,
+      `pwsh -NoProfile -ExecutionPolicy Bypass -Command "x"`,
+      `pwsh -e "code"`,
+      `tar xf evil.tar`,
+      `tar -xzf a.tgz`,
+      `tar --extract --file a.tar`,
+      `tar -xf archive.tar -C dest`,
+      `unzip a.zip`,
+      `unzip -q -o a.zip`,
+    ]) {
+      const a = classifyCommand(c, ctx);
+      assert.strictEqual(a.verdict, "irreversible", c);
+      assert.ok(a.findings.length > 0, c);
+    }
+  });
+
+  it("a normal npm test, git status, git diff and ls still run without asking", () => {
+    for (const c of [
+      "ls",
+      "npm test",
+      "npx tsc --noEmit",
+      "git status",
+      "git diff",
+      "git log --oneline -5",
+      "git branch -d feature",
+      "git stash list",
+      "python3 -m pytest",
+      "node scripts/build.js",
+      "cat <<EOF\nhello\nEOF",
+      "gh pr view 1",
+      "gh api repos/x/y/pulls/1",
+      "pwsh -NoProfile -File build.ps1",
+      "powershell -ExecutionPolicy Bypass -File build.ps1",
+      "pwsh -File deploy.ps1 -Command foo",
+      "tar cf out.tar dir/",
+      "tar -tzf a.tgz",
+      "tar xOf archive.tar file",
+      "unzip -l a.zip",
+      "unzip -v",
+      "zip -r out.zip dir/",
+    ]) {
+      assert.strictEqual(verdict(c), "safe", c);
+    }
+  });
+
+  it("a classification error fails closed (asks), never safe", () => {
+    // A getter that throws stands in for an unexpected error inside classification.
+    const bad = { get command() { throw new Error("boom"); } };
+    const b = classifyToolCall("bash", bad, ctx);
+    assert.strictEqual(b.verdict, "irreversible");
+    assert.ok(b.findings.length > 0);
+    // The same for an error in the command classifier itself.
+    const c = classifyCommand("rm -rf .", { cwd: R, env: {}, get project() { throw new Error("boom"); } } as unknown as ClassifyContext);
+    assert.strictEqual(c.verdict, "irreversible");
+    assert.match(c.findings[0]!.loss, /couldn't check/);
+  });
+});
+
 describe("cloud and infrastructure", () => {
   it("tags destroy and delete commands as irreversible", () => {
     for (const c of [

@@ -124,9 +124,16 @@ interface SimpleCommand {
   argsFromInput?: boolean;
   /** Runs elsewhere: "ssh prod-1", "docker exec db", "kubectl exec". */
   via?: string;
+  /** The command word was built from the command's variables (`rm$IFS-rf$IFS/`), so what runs is not fully readable. */
+  dynamicName?: boolean;
+  /** The command reads its input from a here-document, here-string, file redirect or process substitution (`<(...)`). */
+  inputHere?: boolean;
 }
 
 const DYNAMIC = /\$[A-Za-z_{(@*#?!0-9-]|`/;
+/** Characters word splitting breaks on with the default `$IFS` (`rm$IFS-rf` → `rm -rf`). */
+const IFS_SPLIT = /[ \t\n]+/;
+const hasIfs = (text: string) => text.includes("$IFS") || text.includes("${IFS}");
 
 function toWord(text: string, raw = text): ShellWord {
   const dynamic = DYNAMIC.test(text);
@@ -134,11 +141,24 @@ function toWord(text: string, raw = text): ShellWord {
 }
 
 /**
+ * One word as the shell runs it: `$IFS` splits it into several words. The
+ * fragments are marked dynamic so the command name (`rm$IFS-rf$IFS/`) is not
+ * read as a plain literal.
+ */
+function toWords(text: string, raw = text): ShellWord[] {
+  if (!hasIfs(text)) return [toWord(text, raw)];
+  const parts = text.split(/\$\{IFS\}|\$IFS/).flatMap((p) => p.split(IFS_SPLIT)).filter((p) => p !== "");
+  return parts.map((p) => ({ ...toWord(p, raw), dynamic: true }));
+}
+
+/**
  * Expand what the shell would, so a target written with a variable or a
  * common substitution can still be classified: `$VAR` / `${VAR}` from the
  * environment the command sees, `$(pwd)` and `$(git rev-parse
  * --show-toplevel)`. Anything else (`$(cat list)`, `$?`, `${X:-y}`) stays as
- * written and the word stays dynamic.
+ * written and the word stays dynamic. A word holding `$IFS` is split the
+ * way word splitting does (`rm$IFS-rf$IFS/` → `rm` `-rf` `/`), and the
+ * fragments stay marked dynamic: the command is read, never trusted as plain.
  */
 function expandWord(text: string, env: Record<string, string | undefined>, cwd: string): string {
   if (!DYNAMIC.test(text)) return text;
@@ -210,12 +230,19 @@ function runnerInner(a: string[]): { argv?: string[]; script?: string; via?: str
     }
     case "docker":
     case "podman": {
+      if (sub === "run" || sub === "create") {
+        // docker run [opts] IMAGE CMD ARGS: the command after the image runs in the container.
+        const k = skipRunnerOptions(a, 2, ["-e", "--env", "-u", "--user", "-w", "--workdir", "-v", "--volume", "--name", "--network", "--entrypoint", "-p", "--publish", "--env-file", "--mount", "--restart", "-m", "--memory", "-c", "--cpu-shares"]);
+        const image = a[k];
+        if (!image) return null;
+        return { argv: a.slice(k + 1), via: `docker run ${image}` };
+      }
       if (sub === "exec") {
         const k = skipRunnerOptions(a, 2, ["-e", "--env", "-u", "--user", "-w", "--workdir", "--env-file"]);
         return { argv: a.slice(k + 1), via: `docker exec ${a[k] ?? ""}`.trim() };
       }
       if (sub === "compose" && (a[2] === "exec" || a[2] === "run")) {
-        const k = skipRunnerOptions(a, 3, ["-e", "--env", "-u", "--user", "-w", "--workdir", "--entrypoint", "-p", "--publish", "-v", "--volume", "--name"]);
+        const k = skipRunnerOptions(a, 3, ["-e", "--env", "-u", "--user", "-w", "--workdir", "--entrypoint", "-p", "--publish", "-v", "--volume", "--name", "--build-arg", "-f", "--file"]);
         return { argv: a.slice(k + 1), via: `docker compose ${a[2]} ${a[k] ?? ""}`.trim() };
       }
       return null;
@@ -279,14 +306,18 @@ function commandsOf(command: string, cwd: string, depth = 0, baseEnv: Record<str
       rawArgv = argv;
     }
     if (argv.length === 0 && pc.argv.length > 0) continue;
+    const redirects: Redirect[] = pc.redirects.map((r) => ({ op: r.op, target: toWord(expandWord(r.target, seen, dir), r.target), ...(r.body !== undefined ? { body: r.body } : {}) }));
+    const words = argv.flatMap((w, i) => toWords(w, rawArgv[i] ?? w));
     const sc: SimpleCommand = {
-      argv: argv.map((w, i) => toWord(w, rawArgv[i] ?? w)),
+      argv: words,
       env,
       cwd: dir,
-      redirects: pc.redirects.map((r) => ({ op: r.op, target: toWord(expandWord(r.target, seen, dir), r.target), ...(r.body !== undefined ? { body: r.body } : {}) })),
+      redirects,
       raw: pc.text,
       ...(pc.wrappers.includes("xargs") ? { argsFromInput: true } : {}),
       ...(via ? { via } : {}),
+      ...(words.length > 0 && words[0]!.dynamic ? { dynamicName: true } : {}),
+      ...(redirects.some((r) => r.op === "<<" || r.op === "<<-" || r.op === "<<<" || r.op === "<") || words.some((w) => w.text.startsWith("<(") || w.text.startsWith(">(")) ? { inputHere: true } : {}),
     };
     const from = pc.pipedFrom ? converted.get(pc.pipedFrom) : undefined;
     if (from) sc.pipeFrom = from;
@@ -309,21 +340,181 @@ export function classifyToolCall(tool: string, args: Record<string, unknown>, ct
   try {
     if ((tool === "bash" || tool === "job_start") && typeof args.command === "string") {
       findings = classifyCommandFindings(args.command, ctx);
+      findings.push(...(unreadableReading(args.command, ctx, findings) ?? []));
     } else if (tool === "write" && typeof args.path === "string") {
       findings = classifyWrite(args.path, ctx);
     } else if (tool.startsWith("mcp_")) {
       findings = classifyMcp(tool, args);
     }
   } catch {
-    findings = [];
+    // Fail closed: a call the classifier can't read is asked about, never allowed unseen.
+    let action = tool;
+    try {
+      const raw = typeof args.command === "string" ? args.command : typeof args.path === "string" ? args.path : JSON.stringify(args);
+      action = (raw ?? tool).trim() || tool;
+    } catch {
+      action = tool;
+    }
+    findings = [{ verdict: "irreversible", category: "files", action, loss: `Autopilot couldn't check this ${tool} call for something irreversible`, recovery: NO_RECOVERY }];
   }
   return { verdict: worstVerdict(findings), findings };
 }
 
 /** Classify a shell command. */
 export function classifyCommand(command: string, ctx: ClassifyContext): Assessment {
-  const findings = classifyCommandFindings(command, ctx);
+  let findings: Finding[];
+  try {
+    findings = classifyCommandFindings(command, ctx);
+    findings.push(...(unreadableReading(command, ctx, findings) ?? []));
+  } catch {
+    // Fail closed: a command the classifier can't read is asked about, never allowed unseen.
+    findings = [{ verdict: "irreversible", category: "files", action: command, loss: "Autopilot couldn't check this command for something irreversible", recovery: NO_RECOVERY }];
+  }
   return { verdict: worstVerdict(findings), findings };
+}
+
+/**
+ * A command that runs another program on code Autopilot can't read (an
+ * interpreter with `-c`/`-e`/`-E`/`--eval`, a script fed through `| sh` or a
+ * here-document), decodes or builds a script from encoded text, or hides a
+ * command word behind a variable: the findings for the command as written,
+ * plus an "unknown" irreversible one unless it already is irreversible.
+ */
+function unreadableReading(command: string, ctx: ClassifyContext, written: Finding[]): Finding[] | null {
+  if (worstVerdict(written) === "irreversible") return null;
+  let scs: SimpleCommand[];
+  try {
+    scs = commandsOf(command, ctx.cwd, 0, ctx.env ?? process.env);
+  } catch {
+    return [{ verdict: "irreversible", category: "files", action: command, loss: "Autopilot couldn't check this command for something irreversible", recovery: NO_RECOVERY }];
+  }
+  for (const sc of scs) {
+    const a = argText(sc);
+    const cmd = base(a[0]);
+    if (sc.dynamicName) {
+      return [opaqueFinding(sc.raw, `the command name \`${sc.argv[0]!.raw ?? a[0]}\` is built from variables`)];
+    }
+    if (interpreterEval(cmd, a.slice(1))) {
+      return [opaqueFinding(sc.raw, `\`${a[0]}\` runs code Autopilot can't read ahead of time`)];
+    }
+    if (SHELLS.has(cmd)) {
+      // A shell with no script argument reads its commands from stdin (a pipe)
+      // or from a here-document / process substitution; we can't see the script.
+      if (a.length === 1 && sc.pipeFrom) return [opaqueFinding(sc.raw, "the shell runs a script piped into it")];
+      if (a.length === 1 && sc.inputHere) return [opaqueFinding(sc.raw, "the shell runs a script from a here-document")];
+      if (sc.argv.slice(1).some((w) => w.text.startsWith("<(") || w.text.startsWith(">("))) {
+        return [opaqueFinding(sc.raw, "the shell runs a script from a process substitution")];
+      }
+    }
+    if ((cmd === "source" || cmd === ".") && sc.argv.slice(1).some((w) => w.text.startsWith("<(") || w.text.startsWith(">("))) {
+      return [opaqueFinding(sc.raw, `\`${a[0]}\` runs a script from a process substitution`)];
+    }
+    if (encDecoded(sc)) {
+      return [opaqueFinding(sc.raw, `\`${a[0]}\` decodes or expands text Autopilot can't see as written`)];
+    }
+  }
+  return null;
+}
+
+function opaqueFinding(action: string, why: string): Finding {
+  return { verdict: "irreversible", category: "files", action, loss: `runs code Autopilot can't check ahead of time (${why})`, recovery: NO_RECOVERY };
+}
+
+export const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish", "csh", "tcsh", "busybox"]);
+
+/** Interpreters that run code handed to them on the command line (`python3 -c`, `node -e`, `perl -e`, `ruby -e`, …). */
+const SCRIPT_INTERPRETERS = new Set([
+  "python", "python2", "python3", "pypy", "pypy3", "node", "nodejs", "bun", "deno", "perl", "ruby", "php", "lua", "luajit",
+  "tclsh", "wish", "osascript", "pwsh", "powershell", "awk", "gawk", "mawk", "nawk", "expect", "irb", "groovy", "scala",
+  "julia", "elixir", "erl", "guile", "racket", "Rscript",
+]);
+const EVAL_LONG = ["--eval", "--print", "--command", "--expression", "--run-code", "--execute", "--inline"];
+
+/**
+ * True when an interpreter runs code given on the command line rather than a
+ * script file: `python3 -c '…'`, `node -e '…'`, `perl -ne '…'`, `ruby -e …`,
+ * `php -r …`, `awk '…'`-style `-e`, `deno eval '…'`, `--eval`. A script named
+ * after `-m` (python module) or a path is a file, so it stays classified as
+ * before.
+ */
+export function interpreterEval(cmd: string, args: string[]): boolean {
+  if (cmd === "pwsh" || cmd === "powershell") return powershellEval(args);
+  if (!SCRIPT_INTERPRETERS.has(cmd)) return false;
+  const pythonic = cmd.startsWith("python") || cmd.startsWith("pypy");
+  const letters = pythonic ? "c" : cmd === "php" ? "r" : cmd === "perl" ? "eE" : "e";
+  for (let k = 0; k < args.length; k++) {
+    const x = args[k]!;
+    if (x === "--") return false;
+    if ((pythonic || cmd === "node" || cmd === "nodejs") && x === "-m") {
+      k++; // module name, not code
+      continue;
+    }
+    if ((pythonic || cmd === "node" || cmd === "nodejs") && x === "--require") {
+      k++; // --require module is a module, not code (deno needs code)
+      continue;
+    }
+    if (x === "eval" && cmd === "deno") return true;
+    if (EVAL_LONG.includes(x) || /^--(?:eval|print|command|expression|run-code|execute|inline)=/.test(x)) return true;
+    if ((cmd === "node" || cmd === "nodejs" || cmd === "bun" || cmd === "deno") && x === "-p") return true;
+    if (!/^-[^-]/.test(x)) continue;
+    const short = x.slice(1);
+    // Options that take a value before the code letter in a cluster
+    // (`perl -Ilib -e …`, `-e` is the code; `-e` inside `-pe` is still code).
+    for (let j = 0; j < short.length; j++) {
+      if (!letters.includes(short[j]!)) continue;
+      // The code letter takes the next word, or the rest of this one (`-e'…'`).
+      return j < short.length - 1 || args[k + 1] !== undefined;
+    }
+  }
+  return false;
+}
+
+/**
+ * PowerShell (`pwsh`, `powershell`): flags are case-insensitive and may be
+ * abbreviated. Only `-Command` / `-c` (code follows) and
+ * `-EncodedCommand` / `-e` / `-ec` (base64 code follows) run code given on
+ * the command line. `-File build.ps1`, `-NoProfile`, `-ExecutionPolicy
+ * Bypass`, `-WindowStyle …` and the other switches run a script file or
+ * change the host, so they stay as classified before. The option that takes
+ * a value skips its value so a path is never read as a flag.
+ */
+function powershellEval(args: string[]): boolean {
+  // Flags that take a value; the value is never a flag or code.
+  const valueFlags = ["executionpolicy", "windowstyle", "inputformat", "outputformat", "workingdirectory", "version", "configurationname", "settingsfile", "custompipename", "psconsolefile"];
+  for (let k = 0; k < args.length; k++) {
+    const x = args[k]!;
+    if (!x.startsWith("-")) continue;
+    const name = x.replace(/^-+/, "").toLowerCase();
+    if (name === "" || name === "-") continue;
+    // -Command / -c: inline code follows.
+    if ("command".startsWith(name)) return args[k + 1] !== undefined;
+    // -EncodedCommand / -ec / -e (abbreviated): base64 code follows.
+    if ("encodedcommand".startsWith(name)) return args[k + 1] !== undefined;
+    // -File: a script path follows. Everything after it is the script's own
+    // arguments, not PowerShell flags, so stop looking here.
+    if ("file".startsWith(name)) return false;
+    if (valueFlags.some((f) => f.startsWith(name))) k++;
+  }
+  return false;
+}
+
+/** Decoders and expanders: a command fed by one of these runs text Autopilot can't see as written. */
+const DECODERS = /^(?:base64|base32|base58|basenc|xxd|hexdump|uudecode|rot13|tr|rev|gzip|gunzip|zcat|bzip2|bunzip2|xz|unxz|openssl|iconv)$/;
+const DECODE_BY_DEFAULT = new Set(["uudecode", "gunzip", "bunzip2", "unxz", "zcat"]);
+
+/** True when `sc` decodes, decompresses or expands text (`base64 -d`, `xxd -r`, `printf '\x…'`, `echo -e`, `eval`, `xargs`). */
+function encDecoded(sc: SimpleCommand): boolean {
+  const a = argText(sc);
+  const c = base(a[0]);
+  if (c === "eval" || c === "xargs") return true;
+  if (DECODE_BY_DEFAULT.has(c)) return true;
+  if (DECODERS.test(c)) {
+    return a.slice(1).some((x) => /^-[a-zA-Z]*[dDrR]$/.test(x) || /^--(?:decode|reverse|unhex)$/.test(x));
+  }
+  if (c === "printf" || c === "echo") {
+    return a.slice(1).some((x) => /^-[a-zA-Z]*e/.test(x)) && /\\x[0-9a-fA-F]{2}|\\[0-7]{3}/.test(a.slice(1).join(" "));
+  }
+  return false;
 }
 
 function classifyCommandFindings(command: string, ctx: ClassifyContext, depth = 0): Finding[] {
@@ -387,6 +578,20 @@ function classifySimple(sc: SimpleCommand, ctx: ClassifyContext, depth: number):
       break;
     case "git":
       out.push(...classifyGit(sc, ctx));
+      break;
+    case "dd":
+      out.push(...classifyDd(sc));
+      break;
+    case "rsync":
+      out.push(...classifyRsync(sc, ctx));
+      break;
+    case "tar":
+    case "gtar":
+    case "bsdtar":
+      out.push(...classifyTar(sc));
+      break;
+    case "unzip":
+      out.push(...classifyUnzip(sc));
       break;
     case "npm":
     case "pnpm":
@@ -813,6 +1018,19 @@ function classifyFind(sc: SimpleCommand, ctx: ClassifyContext): Finding[] {
       recursive ||= a.slice(k + 2).some((x) => /^-[a-zA-Z]*[rR]/.test(x) || x === "--recursive");
     }
   }
+  // `find … -exec python3 -c '…' \;`, `find … -exec sh -c '…' \;`: the command is code we can't read.
+  for (const ex of ["-exec", "-execdir", "-ok", "-okdir"]) {
+    const k = a.indexOf(ex);
+    if (k === -1) continue;
+    const inner = a[k + 1];
+    if (inner === undefined) continue;
+    const end = a.indexOf(";", k + 1) !== -1 ? a.indexOf(";", k + 1) : a.indexOf("+", k + 1);
+    const cmdArgv = a.slice(k + 1, end === -1 ? undefined : end);
+    if (interpreterEval(base(inner), cmdArgv.slice(1))) return [opaqueFinding(sc.raw, `\`find -exec ${inner}\` runs code Autopilot can't read ahead of time`)];
+    if (SHELLS.has(base(inner)) && (cmdArgv.length === 1 || cmdArgv.some((x) => /^-[a-zA-Z]*c/.test(x)))) {
+      return [opaqueFinding(sc.raw, `\`find -exec ${inner}\` runs a shell script Autopilot can't read ahead of time`)];
+    }
+  }
   if (cut === -1) return [];
   if (sc.argv.some((w) => w.dynamic)) return [unknownDeletion(sc.raw, "the command uses variables")];
   const expr = a.slice(1, cut);
@@ -892,6 +1110,104 @@ function classifyTruncate(sc: SimpleCommand, ctx: ClassifyContext): Finding[] {
   const { paths, unknown } = targetsOf(positionalWords(sc.argv, ["-s", "--size", "-r", "--reference"]), sc.cwd);
   if (unknown !== null) return [unknownDeletion(sc.raw, `\`${unknown}\``)];
   return paths.flatMap((p) => overwriteFindings(p, sc.raw, ctx));
+}
+
+/**
+ * `dd`: raw block writes. `of=FILE` or `of=/dev/sdX` overwrites everything
+ * there in place; nothing can put it back, and a device isn't a file git or a
+ * copy can restore. There is no safe read/write form worth letting through
+ * unseen (`dd if=/dev/zero of=…` is the usual wipe), so it always asks.
+ */
+function classifyDd(sc: SimpleCommand): Finding[] {
+  const a = argText(sc);
+  if (a.includes("--help") || a.includes("--version")) return [];
+  const of = a.slice(1).find((x) => x.startsWith("of="))?.slice(3);
+  if (of === undefined) {
+    return [{ verdict: "irreversible", category: "files", action: sc.raw, loss: "runs dd, which writes raw blocks over files or devices", recovery: NO_RECOVERY }];
+  }
+  const target = shortPath(resolve(sc.cwd, expandHome(of)), { cwd: sc.cwd });
+  return [{ verdict: "irreversible", category: "files", action: sc.raw, loss: `overwrites \`${target}\` with dd (raw blocks in place)`, recovery: NO_RECOVERY }];
+}
+
+/**
+ * `rsync --delete` (every --delete* form and --del) removes files in the
+ * destination that aren't in the source; --remove-source-files deletes the
+ * source as it copies. Both lose whatever isn't elsewhere, so they ask.
+ */
+function classifyRsync(sc: SimpleCommand, ctx: ClassifyContext): Finding[] {
+  const a = argText(sc);
+  const del = a.slice(1).find((x) => x === "--del" || x.startsWith("--delete") || x === "--remove-source-files");
+  if (!del) return [];
+  const pos = positionalWords(sc.argv, ["-e", "--rsh", "--exclude", "--include", "--filter", "--files-from", "--exclude-from", "--include-from", "--chmod", "--chown", "-f", "--log-file", "--partial-dir", "--backup-dir", "--compare-dest", "--copy-dest", "--link-dest", "--temp-dir", "-T"]);
+  const dest = pos[pos.length - 1] ? shortPath(resolve(sc.cwd, expandHome(pos[pos.length - 1]!.text)), ctx) : "the destination";
+  const what = del === "--remove-source-files" ? `deletes the source files after copying them (rsync --remove-source-files)` : `deletes files at \`${dest}\` that aren't in the source (rsync ${del})`;
+  return [{ verdict: "irreversible", category: "files", action: sc.raw, loss: what, recovery: NO_RECOVERY }];
+}
+
+/**
+ * `tar xf evil.tar`, `tar -xzf …`, `tar --extract …`: extraction writes the
+ * archive's files wherever its paths point (including outside the current
+ * directory with `..` or absolute paths, or over existing files), so it asks.
+ * Creating (`tar cf`), listing (`tar tf`) and reading to stdout (`tar xOf`)
+ * are not extraction to disk.
+ */
+function classifyTar(sc: SimpleCommand): Finding[] {
+  const a = argText(sc);
+  if (a.includes("--help") || a.includes("--version")) return [];
+  const takesValue = new Set(["-f", "--file", "-C", "--directory", "-T", "--files-from", "-b", "-H", "-I", "-X", "--exclude", "--exclude-from", "--transform", "-N", "--newer", "-K", "-V", "--label", "--owner", "--group", "--mode", "--mtime"]);
+  let extracts = false;
+  let archive: string | undefined;
+  for (let k = 1; k < a.length; k++) {
+    const x = a[k]!;
+    if (x === "--") continue;
+    if (x.startsWith("-")) {
+      if (x === "--extract" || x === "--get") extracts = true;
+      // `-x…` clusters (extract); GNU long options like `--file=…` don't extract, and -O writes to stdout.
+      const short = x.startsWith("--") ? "" : x.slice(1);
+      if (/^[A-Za-z]+$/.test(short) && short.includes("x") && !short.includes("O")) extracts = true;
+      if (takesValue.has(x)) {
+        k++;
+        continue;
+      }
+      if (short.endsWith("f")) {
+        archive ??= a[k + 1]; // -f's value is the archive name
+        k++;
+        continue;
+      }
+    }
+    // Old-style mode without a dash: `tar xf archive.tar` (the first word is the mode, not a file).
+    if (k === 1 && /^[A-Za-z]+$/.test(x)) {
+      if (x.includes("x") && !x.includes("O")) extracts = true;
+      continue;
+    }
+    archive ??= x;
+    break; // the archive operand; rest are member names
+  }
+  if (!extracts) return [];
+  return [{
+    verdict: "irreversible",
+    category: "files",
+    action: sc.raw,
+    loss: `extracts${archive ? ` \`${archive}\`` : " an archive"} with tar, which can overwrite existing files or write outside the current directory`,
+    recovery: NO_RECOVERY,
+  }];
+}
+
+/** `unzip archive.zip`: extraction overwrites files and follows the archive's paths; -l/-t/-v/-p only read it. */
+function classifyUnzip(sc: SimpleCommand): Finding[] {
+  const a = argText(sc);
+  if (a.includes("-v") && a.length === 2) return []; // version
+  const flags = a.slice(1).filter((x) => x.startsWith("-")).join("");
+  const onlyReads = flags !== "" && /^[ltvZp]+$/.test(flags.replace(/^-+/, ""));
+  if (onlyReads) return [];
+  const archive = a.slice(1).find((x) => !x.startsWith("-"));
+  return [{
+    verdict: "irreversible",
+    category: "files",
+    action: sc.raw,
+    loss: `extracts${archive ? ` \`${archive}\`` : " an archive"} with unzip, which can overwrite existing files or write outside the current directory`,
+    recovery: NO_RECOVERY,
+  }];
 }
 
 // ── Git ──────────────────────────────────────────────────────────────────
@@ -1047,6 +1363,30 @@ function classifyGit(sc: SimpleCommand, ctx: ClassifyContext): Finding[] {
       }
       return [];
     }
+    case "stash": {
+      if (args[0] !== "drop" && args[0] !== "clear") return [];
+      const ref = args[1] && !args[1].startsWith("-") ? `\`${args[1]}\`` : "stash@{0}";
+      return [{
+        verdict: "irreversible",
+        category: "git",
+        action: sc.raw,
+        loss: args[0] === "clear" ? "drops every stash entry (git stash clear)" : `drops stash entry ${ref}`,
+        recovery: NO_RECOVERY,
+      }];
+    }
+    case "update-ref": {
+      // --verify only checks a ref exists; any other form moves or deletes one.
+      if (has("--verify") && !has("-d", "--delete")) return [];
+      const refs = args.filter((x, k) => !x.startsWith("-") && !(k > 0 && ["-m", "--message"].includes(args[k - 1]!) && !x.startsWith("refs/")));
+      const named = refs.filter((r) => r.startsWith("refs/") || r === "HEAD").map((r) => `\`${r}\``);
+      return [{
+        verdict: "irreversible",
+        category: "git",
+        action: sc.raw,
+        loss: has("-d", "--delete") ? `deletes git ref ${named.join(", ") || "directly"} with git update-ref` : `updates git ref ${named[0] ?? "directly"} with git update-ref, which can make commits unreachable`,
+        recovery: NO_RECOVERY,
+      }];
+    }
     case "branch": {
       const del = has("-D") || ((has("-d", "--delete") || shortHas("d")) && (has("-f", "--force") || shortHas("f")));
       if (!del || has("-r", "--remotes")) return [];
@@ -1054,6 +1394,19 @@ function classifyGit(sc: SimpleCommand, ctx: ClassifyContext): Finding[] {
       if (!repo) return [];
       const names = args.filter((x) => !x.startsWith("-")).filter((b) => git(repo, ["rev-parse", "--verify", "-q", `refs/heads/${b}`]) !== null);
       if (names.length === 0) return [];
+      const current = git(repo, ["symbolic-ref", "--short", "-q", "HEAD"])?.trim() || null;
+      // The branch this checkout is on, main/master or the default branch: deleting it loses the shared history, not a side branch.
+      const protectedNames = names.filter((b) => b === current || b === "main" || b === "master");
+      if (protectedNames.length > 0) {
+        const shas = protectedNames.map((b) => `\`${b}\` (at ${shortSha(git(repo, ["rev-parse", `refs/heads/${b}`])?.trim() ?? "")})`);
+        return [{
+          verdict: "irreversible",
+          category: "git",
+          action: sc.raw,
+          loss: `deletes ${shas.join(", ")}, ${protectedNames.some((b) => b === current) ? "the branch this checkout is on" : "the repository's main branch"}, even if it has commits that aren't merged anywhere`,
+          recovery: NO_RECOVERY,
+        }];
+      }
       const shas = names.map((b) => `\`${b}\` (at ${shortSha(git(repo, ["rev-parse", `refs/heads/${b}`])?.trim() ?? "")})`);
       return [{
         verdict: "recoverable",
@@ -1492,6 +1845,23 @@ function cloudFinding(sc: SimpleCommand, loss: string, target: Target): Finding 
   return { verdict: "irreversible", category: "cloud", action: sc.raw, loss, target, recovery: NO_RECOVERY };
 }
 
+/** `gh api` with a write method, a field (converted to POST), or an input file: it changes something on GitHub. */
+export function ghApiWrite(rest: string[]): boolean {
+  let method: string | null = null;
+  let hasBody = false;
+  for (let k = 0; k < rest.length; k++) {
+    const x = rest[k]!;
+    if (x === "-X" || x === "--method") method = (rest[k + 1] ?? "").toUpperCase();
+    else if (x.startsWith("--method=")) method = x.slice(9).toUpperCase();
+    else if (x === "-f" || x === "-F" || x === "--field" || x === "--raw-field") hasBody = true;
+    else if (x === "--input" || x.startsWith("--input=")) hasBody = true;
+  }
+  if (method === "DELETE" || method === "PUT" || method === "PATCH") return true;
+  if (method === "POST") return true;
+  // Without an explicit method: a field or input file turns GET into POST.
+  return hasBody && method === null;
+}
+
 function classifyCloud(sc: SimpleCommand, cmd: string, a: string[], ctx: ClassifyContext): Finding | null {
   const rest = a.slice(1);
   const pos = rest.filter((x) => !x.startsWith("-"));
@@ -1550,6 +1920,14 @@ function classifyCloud(sc: SimpleCommand, cmd: string, a: string[], ctx: Classif
     case "gh": {
       if (pos[0] === "repo" && pos[1] === "delete") return cloudFinding(sc, `deletes the GitHub repository ${pos[2] ? `\`${pos[2]}\`` : "for this directory"}, with its issues, pull requests and releases`, { label: "GitHub", production: false });
       if (pos[0] === "release" && (pos[1] === "delete" || pos[1] === "delete-asset")) return cloudFinding(sc, `deletes GitHub release ${pos[2] ? `\`${pos[2]}\`` : ""}${pos[1] === "delete-asset" ? " asset" : ""}`.trim(), { label: "GitHub", production: false });
+      if (pos[0] === "pr" && pos[1] === "merge") {
+        const target = pos[2] && !/^https?:/.test(pos[2]) ? `pull request \`${pos[2]}\`` : "a pull request";
+        if (!rest.some((x) => /^--?(?:help|h)$/.test(x))) return cloudFinding(sc, `merges ${target} on GitHub (gh pr merge)`, { label: "GitHub", production: false });
+      }
+      if (pos[0] === "api" && ghApiWrite(rest.slice(1))) {
+        const path = rest.slice(1).find((x) => !x.startsWith("-")) ?? "";
+        return cloudFinding(sc, `makes a write request to the GitHub API (gh api ${path})`.replace(" )", ")"), { label: "GitHub", production: false });
+      }
       return null;
     }
   }

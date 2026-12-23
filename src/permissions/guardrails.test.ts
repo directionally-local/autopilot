@@ -73,6 +73,32 @@ describe("executor guardrails", () => {
     assert.strictEqual(res.ok, true);
   });
 
+  it("asks for interpreter code, piped shells, encodings and other unknown wrappers that auto mode would allow", async () => {
+    const repo = mkdtempSync(join(T, "gate-repo-"));
+    execFileSync("git", ["init", "-q", "-b", "main", repo]);
+    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@e", "-C", repo, "commit", "-q", "--allow-empty", "-m", "init"]);
+    for (const command of [
+      `python3 -c "import shutil; shutil.rmtree('.')"`,
+      `node -e "require('fs').rmSync('./src',{recursive:true})"`,
+      `echo cm0gLXJmIC8= | base64 -d | sh`,
+      "bash <<EOF\nrm -rf .\nEOF",
+      "rm$IFS-rf$IFS/",
+      "rsync -a --delete empty/ ./",
+      "git stash drop",
+      "git branch -D main",
+      "git update-ref -d refs/heads/feature",
+      "gh pr merge 12 --merge",
+    ]) {
+      const ran: string[] = [];
+      const exec = new ToolExecutor([fakeBash(ran)]);
+      const seen: PermissionRequest[] = [];
+      const res = await exec.run(call(command), async (req) => (seen.push(req), "allow"), { cwd: repo });
+      assert.strictEqual(res.ok, false, command);
+      assert.deepStrictEqual(ran, [], command);
+      assert.ok(seen[0]?.destructive, command);
+    }
+  });
+
   it("saves a recovery point before an auto-approved recoverable action, and says so", async () => {
     const repo = mkdtempSync(join(T, "repo-"));
     execFileSync("git", ["init", "-q", repo]);
