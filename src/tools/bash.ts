@@ -13,6 +13,7 @@ import { JobManager, type JobRecord } from "../jobs/manager.js";
 import { trackHandedOffJob } from "../jobs/handoff.js";
 import { collectGitInvocations, scopeKey, type ShellScope } from "./shell-commands.js";
 import { simpleCommands } from "../permissions/shell-commands.js";
+import { sensitiveBashReason } from "../permissions/sensitive-commands.js";
 
 interface Args {
   command: string;
@@ -124,6 +125,10 @@ export const bashTool: ToolSpec<Args> = {
     additionalProperties: false,
   },
   needsPermission: true,
+  // A command that writes a credential location, shell startup file, git hook,
+  // scheduler entry or Autopilot's own config, or that runs a downloaded
+  // script, asks in every mode including auto (ENG-418).
+  permissionReason: (args, ctx) => (typeof args.command === "string" ? sensitiveBashReason(args.command, ctx.cwd) : null),
   render: (args) => ({ title: formatBashTitle(String(args.command ?? "")) }),
   run: (args, ctx) => runBash(args, ctx),
 };

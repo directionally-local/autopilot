@@ -176,8 +176,8 @@ describe("print mode reads credentials only with an exact rule or the flag", () 
     assert.equal((await decideHeadlessPermission(plain, opts())).decision.decision, "allow");
   });
 
-  it("interactive auto mode still approves a credentials read without asking", () => {
-    assert.deepEqual(decidePermission(readEnv(), "auto"), { kind: "resolve", decision: { decision: "allow", scope: "once" } });
+  it("interactive auto mode asks for a credentials read too (ENG-418)", () => {
+    assert.equal(decidePermission(readEnv(), "auto").kind, "prompt");
     assert.equal(decidePermission(readEnv(), "edit").kind, "prompt");
   });
 
@@ -268,8 +268,8 @@ describe("print mode writes credentials only with an exact rule or the flag", ()
     assert.equal((await decideHeadlessPermission(png, opts())).reason, "credentials");
   });
 
-  it("interactive auto mode still approves a credentials write without asking", () => {
-    assert.deepEqual(decidePermission(writeCreds("write"), "auto"), { kind: "resolve", decision: { decision: "allow", scope: "once" } });
+  it("interactive auto mode asks for a credentials write too (ENG-418)", () => {
+    assert.equal(decidePermission(writeCreds("write"), "auto").kind, "prompt");
     assert.equal(decidePermission(writeCreds("edit"), "edit").kind, "prompt");
   });
 
@@ -425,5 +425,48 @@ describe("headless runs don't commit, push or open PRs without --allow-git-write
     const d = await decideHeadlessPermission(bash("git commit -m x"), opts({ rules: { bash: { "**": "allow" } } }));
     assert.equal(d.decision.decision, "deny");
     assert.equal(d.reason, "git_write");
+  });
+});
+
+describe("print mode holds bash persistence writes and private-network fetches to the exact-rule standard (ENG-418)", () => {
+  const sensitiveBash = (command: string, reason: string, extra: Partial<PermissionRequest> = {}): PermissionRequest =>
+    bash(command, { sensitiveReason: reason, ...extra });
+  const NETWORK: PermissionRequest = {
+    tool: tool("web_fetch"),
+    args: { url: "http://10.0.0.1/" },
+    sessionKey: "k",
+    sensitiveReason: "fetches a local or private network address (10.0.0.1, private)",
+  };
+
+  it("denies a startup-file write in auto mode without a rule, and tells the model not to retry", async () => {
+    const d = await decideHeadlessPermission(sensitiveBash("echo x >> ~/.bashrc", "writes a shell startup file (/home/u/.bashrc)"), opts());
+    assert.equal(d.decision.decision, "deny");
+    assert.equal(d.reason, "sensitive");
+    assert.match(d.decision.message ?? "", /do not retry it or ask for permission/);
+    assert.match(d.notice ?? "", /shell startup file/);
+  });
+
+  it("allows it only with a config rule naming the exact command; broad rules, hooks and globs don't count", async () => {
+    const command = "echo x >> ~/.bashrc";
+    const reason = "writes a shell startup file (/home/u/.bashrc)";
+    assert.equal((await decideHeadlessPermission(sensitiveBash(command, reason), opts({ rules: { bash: { "**": "allow" } } }))).decision.decision, "deny");
+    assert.equal((await decideHeadlessPermission(sensitiveBash(command, reason), opts({ rules: { bash: { "echo *": "allow" } } }))).decision.decision, "deny");
+    assert.equal((await decideHeadlessPermission(sensitiveBash(command, reason, withHook({ decision: "allow" })), opts())).decision.decision, "deny");
+    const exact = await decideHeadlessPermission(sensitiveBash(command, reason), opts({ rules: { bash: { [command]: "allow" } } }));
+    assert.equal(exact.decision.decision, "allow");
+    assert.equal(exact.reason, "config_rule");
+  });
+
+  it("denies a private-network fetch without an exact URL rule", async () => {
+    const d = await decideHeadlessPermission(NETWORK, opts());
+    assert.equal(d.decision.decision, "deny");
+    assert.equal(d.reason, "sensitive");
+    assert.equal((await decideHeadlessPermission(NETWORK, opts({ rules: { web_fetch: { "http://10.0.0.1/*": "allow" } } }))).decision.decision, "deny");
+    assert.equal((await decideHeadlessPermission(NETWORK, opts({ rules: { web_fetch: { "http://10.0.0.1/": "allow" } } }))).decision.decision, "allow");
+  });
+
+  it("still approves ordinary bash commands in auto mode", async () => {
+    const d = await decideHeadlessPermission(bash("npm test"), opts());
+    assert.equal(d.decision.decision, "allow");
   });
 });

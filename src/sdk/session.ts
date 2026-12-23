@@ -651,7 +651,8 @@ class InternalSession implements AutopilotSession {
         if (ev.kind === "limit_stopped") this.emit({ type: "status", status: "error" });
       },
       askPermission: async (req) => {
-        if (mode === "auto") return "allow";
+        // Sensitive calls ask in auto mode too (ENG-418).
+        if (mode === "auto" && !req.sensitiveReason) return "allow";
         if (mode === "plan") {
           const { isBlockedInPlanMode, isReadOnlyBash } = await import("../mode.js");
           if (req.tool.name === "bash" && typeof req.args.command === "string" && isReadOnlyBash(req.args.command)) {

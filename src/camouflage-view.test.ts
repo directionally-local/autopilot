@@ -676,6 +676,12 @@ describe("statusSegments", () => {
     assert.match(statusSegments(baseSnapshot({ usage })).warn!, /ctx 85% · \/compact recommended/);
   });
 
+  it("always shows the active mode, auto included, with the modes flag off (ENG-418)", () => {
+    assert.strictEqual(statusSegments(baseSnapshot()).mode, "auto");
+    assert.strictEqual(statusSegments(baseSnapshot({ mode: "edit", modesEnabled: false })).mode, "edit");
+    assert.strictEqual(statusSegments(baseSnapshot({ mode: "plan", modesEnabled: false })).mode, "plan");
+  });
+
   it("names the running tool and the turn's intent", () => {
     const seg = statusSegments(baseSnapshot({ busy: true, turnPhase: "executing", currentTool: "bash", intentTier: "light" }));
     assert.strictEqual(seg.phase, "tool");

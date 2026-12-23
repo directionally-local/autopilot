@@ -3,6 +3,7 @@ import { JobManager, type JobRecord, type JobStatus } from "../jobs/manager.js";
 import { getShellCommand } from "./bash.js";
 import { previewCommand } from "../util/command-preview.js";
 import { commandReadsSecret } from "../util/secret-guard.js";
+import { sensitiveBashReason } from "../permissions/sensitive-commands.js";
 
 interface StartArgs {
   command: string;
@@ -113,6 +114,9 @@ export const jobStartTool: ToolSpec<StartArgs> = {
     additionalProperties: false,
   },
   needsPermission: true,
+  // Same flag as the bash tool: a write to a persistence target or a
+  // downloaded script asks in every mode, auto included (ENG-418).
+  permissionReason: (args, ctx) => (typeof args.command === "string" ? sensitiveBashReason(args.command, ctx.cwd) : null),
   render: (args) => ({ title: formatJobStartTitle(String(args.command ?? "")) }),
   async run(args, ctx) {
     const refusal = commandReadsSecret(args.command, ctx.cwd);

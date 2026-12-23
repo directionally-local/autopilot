@@ -3412,8 +3412,8 @@ export function statusSegments(s: StatusInput): Record<string, string> {
     s.kimiMdStale ? "⚠ project context stale · run /init" : "",
   ].filter(Boolean);
   return {
-    // With modes off (the default) every turn is auto; show no mode badge.
-    mode: !s.modesEnabled ? "" : s.mode === "auto" ? "auto" : s.mode === "plan" ? "plan" : "edit",
+    // The active permission mode is always visible, so `auto` is never silent (ENG-418).
+    mode: s.mode === "auto" ? "auto" : s.mode === "plan" ? "plan" : "edit",
     phase: !s.busy ? "idle" : executing ? "tool" : "thinking",
     // Empty lets the renderer name the running tool row itself.
     activity: executing ? `${capitalize(humanizePhase("executing", tier))} ${s.currentTool}` : s.busy && tier === "heavy" ? "Reasoning" : "",

@@ -6,7 +6,10 @@ export function createDefaultPermissionHandler(options: {
   onRequest?: (req: PermissionRequest) => void;
 }): PermissionHandler {
   return async (req) => {
-    if (options.mode === "auto") {
+    // A sensitive call (credentials location, shell startup file, git hook,
+    // scheduler entry, downloaded script, private-network fetch) asks in auto
+    // mode too (ENG-418); only ordinary calls are approved outright.
+    if (options.mode === "auto" && !req.sensitiveReason) {
       return "allow";
     }
 

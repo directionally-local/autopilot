@@ -45,7 +45,10 @@ export function decidePermission(
   mode: Mode,
   opts: DecidePermissionOptions = {},
 ): PermissionOutcome {
-  if (mode === "auto") return { kind: "resolve", decision: AUTO_ALLOW };
+  // A sensitive call (credentials read/write, private-network fetch, or a
+  // bash command flagged by permissions/sensitive-commands.ts) asks in every
+  // mode, auto included (ENG-418).
+  if (mode === "auto" && !req.sensitiveReason) return { kind: "resolve", decision: AUTO_ALLOW };
   if (mode === "plan" && isBlockedInPlanMode(req.tool.name)) {
     if (
       req.tool.name === "bash" &&

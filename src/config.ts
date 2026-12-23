@@ -170,11 +170,10 @@ export interface AutopilotConfig {
   /** One-time config migrations already checked (each runs at most once). */
   migrations?: ConfigMigrations;
   /**
-   * Feature flag for the plan / edit / auto permission modes. Off by default:
-   * every session runs in auto (tools run without per-call prompts) and the
-   * mode UI (Shift+Tab, /mode, /plan, /edit, /auto, the mode badge) is hidden.
-   * Turn on with `/settings modes on` to get the mode system back, starting
-   * in edit.
+   * Start interactive sessions in edit mode instead of auto (off by default).
+   * The plan / edit / auto modes themselves are always available: Shift+Tab,
+   * /mode, /plan, /edit, /auto and the status-bar badge work in every session;
+   * a sensitive call always asks, auto included (ENG-418).
    */
   modesEnabled?: boolean;
   coauthor?: boolean;

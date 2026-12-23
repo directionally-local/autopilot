@@ -31,8 +31,8 @@ export const CATEGORIES: Category[] = [
     key: "mode",
     label: "Mode",
     commands: [
-      { command: "/settings modes on", description: "turn plan/edit/auto modes on (off by default: always auto)" },
-      { command: "/settings modes off", description: "turn modes off (always auto)" },
+      { command: "/settings modes on", description: "start sessions in edit mode (default: auto); Shift+Tab cycles modes any time" },
+      { command: "/settings modes off", description: "start sessions in auto mode" },
       { command: "/mode edit", description: "switch to edit mode" },
       { command: "/mode plan", description: "switch to plan mode" },
       { command: "/mode auto", description: "switch to auto mode" },

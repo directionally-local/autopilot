@@ -331,13 +331,15 @@ function App({
   );
   const pendingPromptEditRef = useRef<PendingPromptEdit | null>(null);
 
-  // Plan/edit/auto modes are behind a feature flag (cfg.modesEnabled, off by
-  // default): with it off every session runs in auto and the mode UI is hidden.
+  // Sessions start in auto unless cfg.modesEnabled is on, then edit. The mode
+  // system is always available: Shift+Tab, /mode and the status-bar badge work
+  // with the flag off (ENG-418).
   const modesEnabled = cfg?.modesEnabled === true;
   const [mode, setMode] = useState<Mode>(startMode(initialCfg));
   useEffect(() => {
-    // Toggling the flag from /settings: off → back to auto; on → start in edit.
-    setMode((m) => (modesEnabled ? (m === "auto" ? "edit" : m) : "auto"));
+    // Toggling the flag from /settings on starts the session in edit when it
+    // is in auto; turning it off leaves the current mode alone.
+    if (modesEnabled) setMode((m) => (m === "auto" ? "edit" : m));
   }, [modesEnabled]);
   const [codeMode, setCodeMode] = useState<boolean>(false);
   const [intentTier, setIntentTier] = useState<"light" | "medium" | "heavy" | null>(null);
@@ -2313,7 +2315,7 @@ function App({
         if (busyRef.current || supervisorRef.current.isRunning) runInterruptTurn(interruptDepsRef.current!);
       },
       cycleMode: () => {
-        if (modesEnabled) setMode((m) => nextMode(m));
+        setMode((m) => nextMode(m));
       },
       decidePermission,
       denyWithFeedback: (feedback) => {

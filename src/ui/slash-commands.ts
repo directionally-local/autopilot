@@ -811,7 +811,7 @@ const handleModel: Handler = (ctx, rest, arg) => {
 const SETTINGS: Record<string, { key: "modesEnabled" | "postEditDiagnostics" | "projectTour" | "refocusTerminal" | "prFooter" | "inviteTip" | "starTip"; describe: string }> = {
   modes: {
     key: "modesEnabled",
-    describe: "plan / edit / auto permission modes (off: every turn runs in auto)",
+    describe: "start sessions in edit mode (off: start in auto; Shift+Tab or /mode switches any time)",
   },
   diagnostics: {
     key: "postEditDiagnostics",
@@ -866,8 +866,8 @@ const handleSettings: Handler = (ctx, rest) => {
   if (setting.key === "modesEnabled") {
     info(
       on
-        ? "modes on — now in edit (prompts before mutating tools). Shift+Tab cycles edit → plan → auto; /mode switches directly."
-        : "modes off — every turn runs in auto.",
+        ? "modes on — sessions start in edit (prompts before mutating tools). Shift+Tab cycles edit → plan → auto; /mode switches directly."
+        : "modes off — sessions start in auto. Shift+Tab or /mode still switches any time.",
     );
   } else {
     info(`${name} ${on ? "on" : "off"}`);
@@ -1031,23 +1031,10 @@ const handleProvider: Handler = async (ctx, rest) => {
   info(switchedMessage(next, target));
   return true;
 };
-/** Plan/edit/auto modes are feature-flagged (cfg.modesEnabled, off by default).
- *  Returns false — after telling the user how to turn them on — when off. */
-function modesGate(ctx: SlashContext): boolean {
-  if (ctx.cfg?.modesEnabled) return true;
-  ctx.setEvents((e) => [
-    ...e,
-    {
-      kind: "info",
-      key: ctx.mkKey(),
-      text: "Modes are off — every turn runs in auto. Turn plan/edit/auto modes on with  /settings modes on",
-    },
-  ]);
-  return false;
-}
-
+/** Plan/edit/auto modes are always available (ENG-418): Shift+Tab, /mode and
+ *  the status-bar badge work whatever cfg.modesEnabled says; the setting only
+ *  picks the starting mode (edit when on, auto when off). */
 const handleMode: Handler = (ctx, _rest, arg) => {
-  if (!modesGate(ctx)) return true;
   const { setEvents, mkKey, mode } = ctx;
   if (!arg) {
     ctx.setShowModePicker(true);
@@ -1074,21 +1061,18 @@ const handleMode: Handler = (ctx, _rest, arg) => {
 };
 
 const handlePlan: Handler = (ctx) => {
-  if (!modesGate(ctx)) return true;
   ctx.setMode("plan");
   ctx.setEvents((e) => [...e, { kind: "info", key: ctx.mkKey(), text: "mode: plan" }]);
   return true;
 };
 
 const handleAuto: Handler = (ctx) => {
-  if (!modesGate(ctx)) return true;
   ctx.setMode("auto");
   ctx.setEvents((e) => [...e, { kind: "info", key: ctx.mkKey(), text: "mode: auto" }]);
   return true;
 };
 
 const handleEdit: Handler = (ctx) => {
-  if (!modesGate(ctx)) return true;
   ctx.setMode("edit");
   ctx.setEvents((e) => [...e, { kind: "info", key: ctx.mkKey(), text: "mode: edit" }]);
   return true;
