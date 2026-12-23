@@ -375,6 +375,8 @@ describe("headless runs don't commit, push or open PRs without --allow-git-write
       "echo Z2l0IHB1c2g= | base64 -d | sh",
       "git$IFScommit -m x",
       "node -e \"require('child_process').execSync('git push')\"",
+      "pwsh -c \"git push\"",
+      "pwsh -NoProfile -Command \"git commit -m x\"",
     ]) {
       const d = await decideHeadlessPermission(bash(command), opts());
       assert.equal(d.decision.decision, "deny", command);

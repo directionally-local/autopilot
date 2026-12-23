@@ -405,6 +405,17 @@ describe("irreversible-action gate: wrappers, encodings and fail-closed", () => 
       `docker compose run --rm app sh -c "rm -rf ."`,
       `find . -exec sh -c 'rm -f {}' \\;`,
       `find . -exec python3 -c 'import shutil' \\;`,
+      `powershell -Command "Remove-Item -Recurse ."`,
+      `pwsh -c "rm -rf ."`,
+      `pwsh -EncodedCommand SQBFAFgA`,
+      `pwsh -NoProfile -ExecutionPolicy Bypass -Command "x"`,
+      `pwsh -e "code"`,
+      `tar xf evil.tar`,
+      `tar -xzf a.tgz`,
+      `tar --extract --file a.tar`,
+      `tar -xf archive.tar -C dest`,
+      `unzip a.zip`,
+      `unzip -q -o a.zip`,
     ]) {
       const a = classifyCommand(c, ctx);
       assert.strictEqual(a.verdict, "irreversible", c);
@@ -427,6 +438,15 @@ describe("irreversible-action gate: wrappers, encodings and fail-closed", () => 
       "cat <<EOF\nhello\nEOF",
       "gh pr view 1",
       "gh api repos/x/y/pulls/1",
+      "pwsh -NoProfile -File build.ps1",
+      "powershell -ExecutionPolicy Bypass -File build.ps1",
+      "pwsh -File deploy.ps1 -Command foo",
+      "tar cf out.tar dir/",
+      "tar -tzf a.tgz",
+      "tar xOf archive.tar file",
+      "unzip -l a.zip",
+      "unzip -v",
+      "zip -r out.zip dir/",
     ]) {
       assert.strictEqual(verdict(c), "safe", c);
     }

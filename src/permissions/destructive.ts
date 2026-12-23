@@ -438,6 +438,7 @@ const EVAL_LONG = ["--eval", "--print", "--command", "--expression", "--run-code
  * before.
  */
 export function interpreterEval(cmd: string, args: string[]): boolean {
+  if (cmd === "pwsh" || cmd === "powershell") return powershellEval(args);
   if (!SCRIPT_INTERPRETERS.has(cmd)) return false;
   const pythonic = cmd.startsWith("python") || cmd.startsWith("pypy");
   const letters = pythonic ? "c" : cmd === "php" ? "r" : cmd === "perl" ? "eE" : "e";
@@ -464,6 +465,35 @@ export function interpreterEval(cmd: string, args: string[]): boolean {
       // The code letter takes the next word, or the rest of this one (`-e'…'`).
       return j < short.length - 1 || args[k + 1] !== undefined;
     }
+  }
+  return false;
+}
+
+/**
+ * PowerShell (`pwsh`, `powershell`): flags are case-insensitive and may be
+ * abbreviated. Only `-Command` / `-c` (code follows) and
+ * `-EncodedCommand` / `-e` / `-ec` (base64 code follows) run code given on
+ * the command line. `-File build.ps1`, `-NoProfile`, `-ExecutionPolicy
+ * Bypass`, `-WindowStyle …` and the other switches run a script file or
+ * change the host, so they stay as classified before. The option that takes
+ * a value skips its value so a path is never read as a flag.
+ */
+function powershellEval(args: string[]): boolean {
+  // Flags that take a value; the value is never a flag or code.
+  const valueFlags = ["executionpolicy", "windowstyle", "inputformat", "outputformat", "workingdirectory", "version", "configurationname", "settingsfile", "custompipename", "psconsolefile"];
+  for (let k = 0; k < args.length; k++) {
+    const x = args[k]!;
+    if (!x.startsWith("-")) continue;
+    const name = x.replace(/^-+/, "").toLowerCase();
+    if (name === "" || name === "-") continue;
+    // -Command / -c: inline code follows.
+    if ("command".startsWith(name)) return args[k + 1] !== undefined;
+    // -EncodedCommand / -ec / -e (abbreviated): base64 code follows.
+    if ("encodedcommand".startsWith(name)) return args[k + 1] !== undefined;
+    // -File: a script path follows. Everything after it is the script's own
+    // arguments, not PowerShell flags, so stop looking here.
+    if ("file".startsWith(name)) return false;
+    if (valueFlags.some((f) => f.startsWith(name))) k++;
   }
   return false;
 }
@@ -554,6 +584,14 @@ function classifySimple(sc: SimpleCommand, ctx: ClassifyContext, depth: number):
       break;
     case "rsync":
       out.push(...classifyRsync(sc, ctx));
+      break;
+    case "tar":
+    case "gtar":
+    case "bsdtar":
+      out.push(...classifyTar(sc));
+      break;
+    case "unzip":
+      out.push(...classifyUnzip(sc));
       break;
     case "npm":
     case "pnpm":
@@ -1104,6 +1142,72 @@ function classifyRsync(sc: SimpleCommand, ctx: ClassifyContext): Finding[] {
   const dest = pos[pos.length - 1] ? shortPath(resolve(sc.cwd, expandHome(pos[pos.length - 1]!.text)), ctx) : "the destination";
   const what = del === "--remove-source-files" ? `deletes the source files after copying them (rsync --remove-source-files)` : `deletes files at \`${dest}\` that aren't in the source (rsync ${del})`;
   return [{ verdict: "irreversible", category: "files", action: sc.raw, loss: what, recovery: NO_RECOVERY }];
+}
+
+/**
+ * `tar xf evil.tar`, `tar -xzf …`, `tar --extract …`: extraction writes the
+ * archive's files wherever its paths point (including outside the current
+ * directory with `..` or absolute paths, or over existing files), so it asks.
+ * Creating (`tar cf`), listing (`tar tf`) and reading to stdout (`tar xOf`)
+ * are not extraction to disk.
+ */
+function classifyTar(sc: SimpleCommand): Finding[] {
+  const a = argText(sc);
+  if (a.includes("--help") || a.includes("--version")) return [];
+  const takesValue = new Set(["-f", "--file", "-C", "--directory", "-T", "--files-from", "-b", "-H", "-I", "-X", "--exclude", "--exclude-from", "--transform", "-N", "--newer", "-K", "-V", "--label", "--owner", "--group", "--mode", "--mtime"]);
+  let extracts = false;
+  let archive: string | undefined;
+  for (let k = 1; k < a.length; k++) {
+    const x = a[k]!;
+    if (x === "--") continue;
+    if (x.startsWith("-")) {
+      if (x === "--extract" || x === "--get") extracts = true;
+      // `-x…` clusters (extract); GNU long options like `--file=…` don't extract, and -O writes to stdout.
+      const short = x.startsWith("--") ? "" : x.slice(1);
+      if (/^[A-Za-z]+$/.test(short) && short.includes("x") && !short.includes("O")) extracts = true;
+      if (takesValue.has(x)) {
+        k++;
+        continue;
+      }
+      if (short.endsWith("f")) {
+        archive ??= a[k + 1]; // -f's value is the archive name
+        k++;
+        continue;
+      }
+    }
+    // Old-style mode without a dash: `tar xf archive.tar` (the first word is the mode, not a file).
+    if (k === 1 && /^[A-Za-z]+$/.test(x)) {
+      if (x.includes("x") && !x.includes("O")) extracts = true;
+      continue;
+    }
+    archive ??= x;
+    break; // the archive operand; rest are member names
+  }
+  if (!extracts) return [];
+  return [{
+    verdict: "irreversible",
+    category: "files",
+    action: sc.raw,
+    loss: `extracts${archive ? ` \`${archive}\`` : " an archive"} with tar, which can overwrite existing files or write outside the current directory`,
+    recovery: NO_RECOVERY,
+  }];
+}
+
+/** `unzip archive.zip`: extraction overwrites files and follows the archive's paths; -l/-t/-v/-p only read it. */
+function classifyUnzip(sc: SimpleCommand): Finding[] {
+  const a = argText(sc);
+  if (a.includes("-v") && a.length === 2) return []; // version
+  const flags = a.slice(1).filter((x) => x.startsWith("-")).join("");
+  const onlyReads = flags !== "" && /^[ltvZp]+$/.test(flags.replace(/^-+/, ""));
+  if (onlyReads) return [];
+  const archive = a.slice(1).find((x) => !x.startsWith("-"));
+  return [{
+    verdict: "irreversible",
+    category: "files",
+    action: sc.raw,
+    loss: `extracts${archive ? ` \`${archive}\`` : " an archive"} with unzip, which can overwrite existing files or write outside the current directory`,
+    recovery: NO_RECOVERY,
+  }];
 }
 
 // ── Git ──────────────────────────────────────────────────────────────────
