@@ -119,7 +119,7 @@ npx autopilot-ai
 
 > **Coming from `kimiflare`?** The package was renamed. Run `npm uninstall -g kimiflare && npm install -g autopilot-ai` and use `autopilot` instead of `kimiflare`. Your settings, keys, sessions, memory, traces and cost history are kept: on first start Autopilot moves `~/.config/kimiflare` to `~/.config/autopilot`, `~/.local/share/kimiflare` and `~/.kimiflare` to `~/.local/share/autopilot`, and `~/.local/state/kimiflare` to `~/.local/state/autopilot` (honouring `XDG_*_HOME`), and leaves a symlink at each old path so an older `kimiflare` binary still finds the same files. A file that already exists in the new folder is never overwritten; it stays in the old folder and Autopilot names it once. Project `.kimiflare/` folders are not moved: Autopilot reads `.autopilot/` first, then `.kimiflare/`, and creates only `.autopilot/`. `KIMIFLARE_*` environment variables still work.
 
-Requires Node.js 22.23.4+, 24.22.1+ or 26.12.1+ (earlier releases have the Brotli bug CVE-2026-111497, and `web_fetch` refuses to run on them).
+Requires Node.js 22.23.4+, 24.22.1+ or 26.15.1+ (earlier releases have the security bugs CVE-2026-111497 or CVE-2026-143945, and `web_fetch` refuses to run on them).
 
 If npm warns that it blocked `isolated-vm`'s install script, nothing is broken: `isolated-vm` is an optional dependency that ships prebuilt binaries for Node 22 and 24, and on a Node version without one Autopilot runs with Code Mode's sandbox off and tells you once per session how to build it.
 
