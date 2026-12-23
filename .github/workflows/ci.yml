@@ -41,10 +41,10 @@ jobs:
         if: env.RUN_CHECK != 'true'
         run: echo "Node ${{ matrix.node-version }} is checked on main, in the merge queue and on release PRs; this PR is checked on Node 24."
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         if: env.RUN_CHECK == 'true'
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         if: env.RUN_CHECK == 'true'
         with:
           node-version: ${{ matrix.node-version }}
@@ -88,7 +88,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
 

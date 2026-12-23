@@ -34,14 +34,14 @@ jobs:
       # workflow's own GITHUB_TOKEN creates the release, and the PAT only opens
       # the next release PR so CI runs on it without manual approval.
       - name: Create the release
-        uses: googleapis/release-please-action@v4
+        uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4
         id: release
         with:
           token: ${{ github.token }}
           skip-github-pull-request: true
 
       - name: Open the next release PR
-        uses: googleapis/release-please-action@v4
+        uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4
         id: pr
         with:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.DEPS_BOT_TOKEN || github.token }}
@@ -55,7 +55,12 @@ jobs:
   # from package.json (autopilot-ai).
   publish:
     needs: release-please
-    if: needs.release-please.outputs.release_created == 'true' || github.event_name == 'workflow_dispatch'
+    # Publish only from main: a manual re-run on main re-publishes the version in package.json
+    # (idempotent; skips versions already on npm), and an automated run publishes only when
+    # release-please just cut a release for main. A dispatch from a branch cannot publish.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (needs.release-please.outputs.release_created == 'true' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     # Pin the job to the npm environment so npm's trusted publisher can require it (ENG-642).
     environment: npm
@@ -64,10 +69,10 @@ jobs:
       id-token: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Setup Node
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "22"
           check-latest: true
@@ -79,7 +84,9 @@ jobs:
         run: npm install -g npm@11.21.3
 
       - name: Install
-        run: npm ci
+        # --ignore-scripts: the publish job runs with npm trusted-publishing OIDC; package lifecycle
+        # scripts must never execute during a release. The published package has no install scripts.
+        run: npm ci --ignore-scripts
 
       - name: Build
         run: npm run build
