@@ -176,14 +176,33 @@ export async function resolveNetworkTarget(url: string | URL, toolName = "web_fe
   };
 }
 
-/** True when the target's first non-public address is loopback (127.0.0.0/8, ::1, localhost names). */
+/**
+ * True when ANY resolved address is non-public and not loopback (private,
+ * link-local, metadata, unspecified or reserved). `nonPublic` is the first
+ * non-public address, used for descriptions and errors; this says whether the
+ * target has any non-loopback non-public address at all, so a name resolving
+ * to both 127.0.0.1 and 169.254.169.254 is not treated as loopback-only.
+ */
+export function hasNonLoopbackNonPublic(target: NetworkTarget): boolean {
+  return target.addresses.some((a) => a.class !== "public" && a.class !== "loopback");
+}
+
+/**
+ * True when the target is safe to allow from auto mode: it has at least one
+ * loopback address (127.0.0.0/8, ::1, localhost names) and no other
+ * non-public address. A mixed name (loopback plus private/link-local/metadata)
+ * is not loopback-only and must still ask.
+ */
 export function isLoopbackTarget(target: NetworkTarget): boolean {
-  return target.nonPublic?.class === "loopback";
+  return target.nonPublic !== null && !hasNonLoopbackNonPublic(target);
 }
 
 /** Human-readable description of a non-public target, for reasons and errors. */
 export function describeNonPublic(target: NetworkTarget): string | null {
-  const hit = target.nonPublic;
+  // When a name resolves to both loopback and a private/link-local address,
+  // describe the dangerous one rather than whichever came first.
+  const nonPublic = target.addresses.filter((a) => a.class !== "public");
+  const hit = nonPublic.find((a) => a.class !== "loopback") ?? nonPublic[0] ?? null;
   if (!hit) return null;
   const where = hit.address === target.hostname ? hit.address : `${target.hostname} → ${hit.address}`;
   return `a local or private network address (${where}, ${hit.class})`;

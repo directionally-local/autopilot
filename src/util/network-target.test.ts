@@ -2,8 +2,11 @@ import { afterEach, describe, it } from "node:test";
 import assert from "node:assert";
 import {
   classifyAddress,
+  hasNonLoopbackNonPublic,
+  isLoopbackTarget,
   networkPermissionTarget,
   networkTargetReason,
+  nonLoopbackNetworkReason,
   resolveNetworkTarget,
   setLookupForTests,
 } from "./network-target.js";
@@ -108,6 +111,27 @@ describe("resolveNetworkTarget", () => {
     assert.strictEqual((await resolveNetworkTarget("http://metadata.google.internal/")).nonPublic?.class, "link-local");
     assert.strictEqual((await resolveNetworkTarget("http://mixed.test/")).nonPublic?.address, "10.0.0.5");
     assert.strictEqual((await resolveNetworkTarget("https://example.test/")).nonPublic, null);
+  });
+
+  it("does not treat a mixed loopback + metadata name as loopback-only", async () => {
+    const answers: Record<string, string[]> = {
+      "mixed-loopback.test": ["127.0.0.1", "169.254.169.254"],
+      "rebind.attacker.test": ["127.0.0.1"],
+    };
+    setLookupForTests(async (name) => answers[name] ?? []);
+    const mixed = await resolveNetworkTarget("http://mixed-loopback.test/");
+    assert.strictEqual(mixed.nonPublic?.class, "loopback");
+    assert.strictEqual(hasNonLoopbackNonPublic(mixed), true);
+    assert.strictEqual(isLoopbackTarget(mixed), false);
+    const reason = await nonLoopbackNetworkReason("http://mixed-loopback.test/", "web_fetch");
+    assert.ok(typeof reason === "string" && /fetches /.test(reason), String(reason));
+
+    const onlyLoopback = await resolveNetworkTarget("http://rebind.attacker.test/");
+    assert.strictEqual(isLoopbackTarget(onlyLoopback), true);
+    assert.strictEqual(await nonLoopbackNetworkReason("http://rebind.attacker.test/", "web_fetch"), null);
+
+    const localhost = await resolveNetworkTarget("http://localhost:3000/");
+    assert.strictEqual(isLoopbackTarget(localhost), true);
   });
 
   it("rejects non-http(s) schemes", async () => {
