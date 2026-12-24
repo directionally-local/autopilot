@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert";
 import { compactAfterTurn, compactConversation, compactMidTurn, compactOnIdleReturn, type AutoCompactionDeps } from "./auto-compaction.js";
-import { prepareAutoFresh, preFreshCheckpoint } from "./auto-fresh.js";
+import { preFreshCheckpoint } from "./auto-fresh.js";
 import { ArtifactStore, emptySessionState, type SessionState } from "./session-state.js";
 import type { ChatMessage } from "./messages.js";
 import { createMemoryRecorder } from "../trace/recorder.js";
@@ -149,21 +149,12 @@ describe("compactAfterTurn", () => {
 describe("auto-fresh", () => {
   const base = { compiledContext: true, sessionState: emptySessionState("t"), artifactStore: new ArtifactStore(), now: () => 1_700_000_000_000 };
 
-  it("checkpoints a non-empty session before summarizing", async () => {
-    const order: string[] = [];
-    const summary = await prepareAutoFresh({
-      ...base,
-      messages: history(1),
-      saveCheckpoint: async (cp) => {
-        order.push(`checkpoint ${cp.id} @${cp.turnIndex}`);
-      },
-      summarize: async () => {
-        order.push("summarize");
-        return "carry on";
-      },
-    });
-    assert.strictEqual(summary, "carry on");
-    assert.deepStrictEqual(order, ["checkpoint cp_prefresh_1700000000000 @3", "summarize"]);
+  it("labels the pre-fresh checkpoint at the end of a non-empty history", () => {
+    const checkpoint = preFreshCheckpoint({ ...base, messages: history(1) });
+    assert.ok(checkpoint);
+    assert.strictEqual(checkpoint.id, "cp_prefresh_1700000000000");
+    assert.strictEqual(checkpoint.label, "pre-fresh auto-save");
+    assert.strictEqual(checkpoint.turnIndex, 3);
   });
 
   it("has no checkpoint for an empty session, and keeps state only for compiled context", () => {

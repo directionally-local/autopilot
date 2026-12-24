@@ -144,6 +144,8 @@ export interface SessionManagerDeps {
   setCfg: React.Dispatch<React.SetStateAction<AutopilotConfig | null>>;
   /** The saved global model; switching sessions must not overwrite it. */
   defaultModelRef: React.MutableRefObject<string>;
+  /** Clear App's delivery state when replacing the conversation. */
+  resetHandoffNotices: () => void;
   /** Stable key generator for event-list items. */
   mkKey: () => string;
 }
@@ -153,6 +155,8 @@ export interface SessionManager {
   // calling `sessionIdRef.current` unchanged).
   sessionIdRef: React.MutableRefObject<string | null>;
   sessionTitleRef: React.MutableRefObject<string | null>;
+  /** The session this one continues from after a context handoff (persisted as `continuedFrom`). */
+  continuedFromRef: React.MutableRefObject<string | null>;
 
   // Picker state (powers the resume + checkpoint modals).
   resumeSessions: SessionSummary[] | null;
@@ -219,6 +223,7 @@ export function useSessionManager(deps: SessionManagerDeps): SessionManager {
   const sessionIdRef = useRef<string | null>(null);
   const sessionCreatedAtRef = useRef<string | null>(null);
   const sessionTitleRef = useRef<string | null>(null);
+  const continuedFromRef = useRef<string | null>(null);
 
   const [resumeSessions, setResumeSessions] = useState<SessionSummary[] | null>(null);
   const [checkpointSession, setCheckpointSession] = useState<SessionSummary | null>(null);
@@ -321,6 +326,7 @@ export function useSessionManager(deps: SessionManagerDeps): SessionManager {
         createdAt: sessionCreatedAtRef.current,
         updatedAt: now,
         title: sessionTitleRef.current ?? undefined,
+        continuedFrom: continuedFromRef.current ?? undefined,
         messages: d.messagesRef.current,
         sessionState: d.compiledContextRef.current ? d.sessionStateRef.current : undefined,
         artifactStore: serializeArtifactStore(d.artifactStoreRef.current),
@@ -365,6 +371,7 @@ export function useSessionManager(deps: SessionManagerDeps): SessionManager {
         const loaded = checkpointId ? await loadSessionFromCheckpoint(filePath, checkpointId) : null;
         const file = loaded ? loaded.file : await loadSession(filePath);
 
+        d.resetHandoffNotices();
         d.messagesRef.current = file.messages;
         // Restoring a checkpoint of the current session discards the turns
         // that ended after it: a negative signal for those turns.
@@ -376,6 +383,7 @@ export function useSessionManager(deps: SessionManagerDeps): SessionManager {
         turnHistoryRef.current = [];
         sessionIdRef.current = file.id;
         sessionTitleRef.current = file.title ?? null;
+        continuedFromRef.current = file.continuedFrom ?? null;
         if (file.title) setTerminalTitle(file.title);
         setLogSessionId(file.id);
         sessionCreatedAtRef.current = file.createdAt;
@@ -459,6 +467,7 @@ export function useSessionManager(deps: SessionManagerDeps): SessionManager {
         if (!checkpointId) {
           const threshold = d.cfg?.autoFreshSuggestionTurns ?? DEFAULT_AUTO_FRESH_SUGGESTION_TURNS;
           if (
+            d.cfg?.autoFreshEnabled !== false &&
             threshold > 0 &&
             nonSystemCount >= threshold &&
             (d.mode === "auto" || d.mode === "edit")
@@ -548,8 +557,10 @@ export function useSessionManager(deps: SessionManagerDeps): SessionManager {
     setLogSessionId(null);
     sessionCreatedAtRef.current = null;
     sessionTitleRef.current = null;
+    continuedFromRef.current = null;
     setTerminalTitle("autopilot");
     const d = depsRef.current;
+    d.resetHandoffNotices();
     // A new session starts on the saved global model, not one explicitly
     // selected for the session that just ended. An automatic free-tier
     // fallback stays in place: it protects the saved choice on disk.
@@ -566,6 +577,7 @@ export function useSessionManager(deps: SessionManagerDeps): SessionManager {
   return {
     sessionIdRef,
     sessionTitleRef,
+    continuedFromRef,
     resumeSessions, setResumeSessions,
     checkpointSession, setCheckpointSession,
     checkpointList, setCheckpointList,
