@@ -26,6 +26,7 @@ import {
 import { loadClaudeCommands } from "./commands.js";
 import { formatChecklist, formatSessionLine, scanSetup, sessionStartNotice, setupImportReport } from "./setup.js";
 import { loadCustomCommands } from "../commands/loader.js";
+import { trustProjectFiles } from "../util/project-trust.js";
 import { renderCommand } from "../commands/renderer.js";
 import { ToolExecutor } from "../tools/executor.js";
 import type { ToolSpec } from "../tools/registry.js";
@@ -487,7 +488,8 @@ describe("commands", () => {
     assert.equal((await renderCommand(review, "/review-pr 42", { cwd: repo })).prompt.trim(), "Review PR #42 and list risks.");
   });
 
-  it("joins Autopilot's commands, which win a name clash", async () => {
+  it("joins trusted Autopilot commands, which win a name clash", async () => {
+    trustProjectFiles([join(repo, ".autopilot", "commands", "explain.md")]);
     const { commands } = await loadCustomCommands(repo);
     const explain = commands.find((c) => c.name === "explain")!;
     assert.equal(explain.importedFrom, undefined);

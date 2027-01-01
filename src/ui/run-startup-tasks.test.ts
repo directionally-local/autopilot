@@ -7,6 +7,7 @@ import type { Cfg } from "../app.js";
 import type { ChatEvent } from "./view-types.js";
 import { writeState } from "../util/state.js";
 import { runStartupTasks } from "./run-startup-tasks.js";
+import { trustProjectFiles } from "../util/project-trust.js";
 
 const settle = () => new Promise((r) => setTimeout(r, 500));
 
@@ -78,6 +79,7 @@ describe("startup is nearly silent", () => {
     const dir = mkdtempSync(join(tmpdir(), "quiet-start-cmd-"));
     mkdirSync(join(dir, ".autopilot", "commands"), { recursive: true });
     writeFileSync(join(dir, ".autopilot", "commands", "tour.md"), "Say hi\n");
+    trustProjectFiles([join(dir, ".autopilot", "commands", "tour.md")]);
     mkdirSync(join(dir, ".agents", "skills"), { recursive: true });
     writeFileSync(join(dir, ".agents", "skills", "broken.md"), "# no front matter\n");
     const lines = await startupLines(dir, { model: "some/model", provider: "custom", baseUrl: "http://127.0.0.1:9/v1", memoryEnabled: false });

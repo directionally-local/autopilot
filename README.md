@@ -926,15 +926,19 @@ new path. `/hooks path` prints all four.
 
 A repository can ship hooks (`.autopilot/settings.json`,
 `.kimiflare/settings.json`) and language servers (`.autopilot/lsp.json`,
-or the older `.kimiflare/lsp.json`),
-and both run commands on your machine. Autopilot does not load a
+or the older `.kimiflare/lsp.json`), and native slash commands
+(`.autopilot/commands/**/*.md` or `.kimiflare/commands/**/*.md`).
+These files can run commands on your machine. Autopilot does not load a
 project's copies until you have trusted them, so cloning a repository and
 starting Autopilot in it runs nothing the repository chose. When a project
 has untrusted settings, Autopilot says so at startup.
 
 - `/trust` (or `autopilot trust` in the project directory) lists every
   command the files would run. `/trust yes` (or answering `y`) trusts
-  exactly that content.
+  exactly that content. Native project slash commands (including prompt-only
+  templates) need this review before loading or overriding a global command.
+  Shell snippets are listed without executing them. `/trust yes` reloads
+  slash commands immediately; edited or deleted cached commands cannot run.
 - Trust is recorded per file as a SHA-256 of its content in
   `~/.config/autopilot/trusted-project-files.json`. Any later change,
   such as a `git pull` or a branch switch, needs review again.

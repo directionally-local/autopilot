@@ -8,8 +8,7 @@ import { parseFrontmatter } from "./frontmatter.js";
 import type { CommandSource, CustomCommand, LoadResult } from "./types.js";
 import { configPath, legacyProjectDir, projectDir } from "../util/app-dirs.js";
 import { loadClaudeCommands } from "../import/commands.js";
-
-const MAX_COMMAND_FILE_BYTES = 256 * 1024;
+import { MAX_COMMAND_FILE_BYTES, readProjectCommandFile } from "./project-files.js";
 
 /** Where new project commands are saved (`.autopilot/commands`). */
 export function projectCommandsDir(cwd: string = process.cwd()): string {
@@ -49,7 +48,7 @@ export async function loadCustomCommands(
         onlyFiles: true,
         suppressErrors: true,
       });
-      return Promise.all(files.map((file) => loadOne(file, safeDir, source, warnings)));
+      return Promise.all(files.map((file) => loadOne(file, safeDir, source, warnings, cwd)));
     }),
   );
   for (const loaded of perSource) {
@@ -106,9 +105,17 @@ async function loadOne(
   rootDir: string,
   source: CommandSource,
   warnings: string[],
+  cwd: string,
 ): Promise<CustomCommand | null> {
   let content: string;
-  try {
+  if (source === "project") {
+    const read = readProjectCommandFile(file, cwd);
+    if (!read || !read.trusted) {
+      warnings.push(`project command ${file} is unreadable or not trusted — review with /trust`);
+      return null;
+    }
+    content = read.content;
+  } else try {
     const handle = await open(file, "r");
     try {
       const stats = await handle.stat();
@@ -142,6 +149,7 @@ async function loadOne(
     template: body,
     source,
     filepath: file,
+    ...(source === "project" ? { projectContent: content } : {}),
   };
   if (data.description) cmd.description = data.description;
 

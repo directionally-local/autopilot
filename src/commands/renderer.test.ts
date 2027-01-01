@@ -7,7 +7,7 @@ import { renderCommand, tokenizeArgs } from "./renderer.js";
 import type { CustomCommand } from "./types.js";
 
 const cmd = (template: string, extras: Partial<CustomCommand> = {}): CustomCommand => ({
-  name: "test", template, source: "project", filepath: "/fake.md", ...extras,
+  name: "test", template, source: "global", filepath: "/fake.md", ...extras,
 });
 const tempDir = (): Promise<string> => mkdtemp(path.join(os.tmpdir(), "kimiflare-renderer-"));
 const writeIn = async (dir: string, name: string, contents: string): Promise<string> => {
