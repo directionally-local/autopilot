@@ -360,7 +360,7 @@ describe("UserPromptSubmit hooks on server prompts", () => {
 });
 
 describe("GET /event stream receives session events (ENG-1246)", () => {
-  it("delivers the session's assistant.delta and session.completed to a connected /event client", async () => {
+  it("tags every event from two concurrent sessions on the same /event stream", async () => {
     const dir = await mkdtemp(join(tmpdir(), "autopilot-event-stream-"));
     const oldConfigHome = process.env.XDG_CONFIG_HOME;
     const oldDataHome = process.env.XDG_DATA_HOME;
@@ -369,7 +369,15 @@ describe("GET /event stream receives session events (ENG-1246)", () => {
     process.env.XDG_DATA_HOME = join(dir, "data");
     process.env.AUTOPILOT_RUNS_DB = join(dir, "runs.db");
 
-    // Minimal OpenAI-compatible stub: one assistant reply, streaming or not.
+    // This regression must never fall through to a real provider, even under a configured CLI.
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (new URL(String(input)).hostname !== "127.0.0.1") throw new Error("unexpected non-local test request");
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    // Hold both model calls until they overlap, without timing-dependent sleeps.
+    const pendingReplies: Array<() => void> = [];
     const llm = createServer((req, res) => {
       let body = "";
       req.on("data", (chunk) => (body += chunk));
@@ -380,25 +388,29 @@ describe("GET /event stream receives session events (ENG-1246)", () => {
           return;
         }
         if (req.url?.includes("/chat/completions")) {
-          if (body.includes('"stream":true')) {
-            res.writeHead(200, { "Content-Type": "text/event-stream" });
-            const chunk = (delta: Record<string, unknown>, finish: string | null = null) =>
-              `data: ${JSON.stringify({ id: "chatcmpl-stub", object: "chat.completion.chunk", created: 1, model: "stub-model", choices: [{ index: 0, delta, finish_reason: finish }], ...(finish ? { usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 } } : {}) })}\n\n`;
-            res.write(chunk({ role: "assistant", content: "stub reply ok" }));
-            res.write(chunk({}, "stop"));
-            res.write("data: [DONE]\n\n");
-            res.end();
-            return;
-          }
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({
-            id: "chatcmpl-stub",
-            object: "chat.completion",
-            created: 1,
-            model: "stub-model",
-            choices: [{ index: 0, message: { role: "assistant", content: "stub reply ok" }, finish_reason: "stop" }],
-            usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
-          }));
+          const reply = body.includes("say alpha") ? "alpha" : "beta";
+          pendingReplies.push(() => {
+            if (body.includes('"stream":true')) {
+              res.writeHead(200, { "Content-Type": "text/event-stream" });
+              const chunk = (delta: Record<string, unknown>, finish: string | null = null) =>
+                `data: ${JSON.stringify({ id: "chatcmpl-stub", object: "chat.completion.chunk", created: 1, model: "stub-model", choices: [{ index: 0, delta, finish_reason: finish }], ...(finish ? { usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 } } : {}) })}\n\n`;
+              res.write(chunk({ role: "assistant", content: reply }));
+              res.write(chunk({}, "stop"));
+              res.write("data: [DONE]\n\n");
+              res.end();
+              return;
+            }
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({
+              id: "chatcmpl-stub",
+              object: "chat.completion",
+              created: 1,
+              model: "stub-model",
+              choices: [{ index: 0, message: { role: "assistant", content: reply }, finish_reason: "stop" }],
+              usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
+            }));
+          });
+          if (pendingReplies.length === 2) for (const sendReply of pendingReplies) sendReply();
           return;
         }
         res.writeHead(404);
@@ -418,6 +430,8 @@ describe("GET /event stream receives session events (ENG-1246)", () => {
     try {
       const { port } = await listen(server);
       let sseText = "";
+      let buffer = "";
+      const events: Array<{ event: string; data: Record<string, unknown> }> = [];
       let markConnected!: () => void;
       const connected = new Promise<void>((resolve) => { markConnected = resolve; });
       let markCompleted!: () => void;
@@ -426,26 +440,51 @@ describe("GET /event stream receives session events (ENG-1246)", () => {
         res.setEncoding("utf8");
         res.on("data", (chunk: string) => {
           sseText += chunk;
-          if (sseText.includes("event: server.connected")) markConnected();
-          if (sseText.includes("event: session.completed")) markCompleted();
+          buffer += chunk;
+          const frames = buffer.split("\n\n");
+          buffer = frames.pop() ?? "";
+          for (const frame of frames) {
+            const event = frame.match(/^event: (.+)$/m)?.[1];
+            const data = frame.match(/^data: (.+)$/m)?.[1];
+            if (!event || !data) continue;
+            events.push({ event, data: JSON.parse(data) as Record<string, unknown> });
+            if (event === "server.connected") markConnected();
+            if (events.filter((entry) => entry.event === "session.completed").length === 2) markCompleted();
+          }
         });
       });
       sseReq.on("error", () => {});
       sseReq.end();
       await connected;
 
-      const res = await fetch(`http://127.0.0.1:${port}/prompt`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt: "say ok", cwd: dir, model: "stub-model" }),
-      });
-      assert.equal(res.status, 202);
-      await Promise.race([
-        completed,
-        new Promise<void>((_, reject) => setTimeout(() => reject(new Error(`no session.completed on /event; saw:\n${sseText}`)), 15000)),
-      ]);
-      assert.match(sseText, /event: assistant\.delta\ndata: \{"delta":"stub reply ok"\}/);
-      assert.match(sseText, /event: session\.completed\ndata: \{[^\n]*"sessionId"/);
+      const sessions = await Promise.all(["alpha", "beta"].map(async (reply) => {
+        const res = await fetch(`http://127.0.0.1:${port}/prompt`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prompt: `say ${reply}`, cwd: dir, model: "stub-model" }),
+        });
+        assert.equal(res.status, 202);
+        const { sessionId } = await res.json() as { sessionId: string };
+        return { sessionId, reply };
+      }));
+      let markTimedOut!: (error: Error) => void;
+      const timeout = setTimeout(() => { markTimedOut(new Error(`missing concurrent completion on /event; saw:\n${sseText}`)); }, 15_000);
+      try {
+        await Promise.race([completed, new Promise<never>((_, reject) => { markTimedOut = reject; })]);
+      } finally {
+        clearTimeout(timeout);
+      }
+      assert.equal(pendingReplies.length, 2, "both model calls overlapped");
+      assert.notEqual(sessions[0]!.sessionId, sessions[1]!.sessionId);
+      for (const entry of events.filter((entry) => entry.event !== "server.connected")) {
+        assert.ok(sessions.some(({ sessionId }) => sessionId === entry.data.sessionId), `${entry.event} has its session id`);
+      }
+      for (const { sessionId, reply } of sessions) {
+        const own = events.filter((entry) => entry.data.sessionId === sessionId);
+        assert.equal(own.filter((entry) => entry.event === "assistant.delta").map((entry) => entry.data.delta).join(""), reply);
+        assert.equal(own.filter((entry) => entry.event === "session.completed").length, 1);
+        assert.ok(own.some((entry) => entry.event === "usage.update"));
+      }
     } finally {
       sseReq?.destroy();
       await close(server);
@@ -454,6 +493,7 @@ describe("GET /event stream receives session events (ENG-1246)", () => {
       restoreEnv("XDG_CONFIG_HOME", oldConfigHome);
       restoreEnv("XDG_DATA_HOME", oldDataHome);
       restoreEnv("AUTOPILOT_RUNS_DB", oldRunsDb);
+      globalThis.fetch = realFetch;
       await rm(dir, { recursive: true, force: true });
     }
   });

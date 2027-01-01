@@ -141,6 +141,14 @@ const activeRuns = new Map<string, ActiveSession>();
  * only ever delivered `server.connected` (ENG-1246).
  */
 const eventStreamClients = new Set<SseClient>();
+
+/** Tag every legacy session event so clients can isolate concurrent sessions. */
+function broadcastSessionEvent(active: ActiveSession, event: string, data: Record<string, unknown>): void {
+  for (const client of active.sseClients) {
+    client.send(event, { ...data, sessionId: active.sessionFile.id });
+  }
+}
+
 const MAX_NODE_TIMEOUT_MS = 2_147_000_000;
 
 function parseOptionalBudgetInteger(body: Record<string, unknown>, name: string, minimum = 1): number | null | undefined {
@@ -862,7 +870,7 @@ export function setupRoutes(config: AutopilotConfig, options: { dlRuntime?: DlAp
           const event = hookFailureEvent(notice);
           active.hookFailures?.set(notice.hookId, event);
           if (!notice.firstInSession) return;
-          for (const client of active.sseClients) client.send("hook.failed", event);
+          broadcastSessionEvent(active, "hook.failed", event);
         });
 
         // Start agent turn in background
@@ -1030,34 +1038,28 @@ async function runAgentTurnForSession(active: ActiveSession, config: AutopilotCo
   const callbacks: AgentCallbacks = {
     onTextDelta: (delta) => {
       if (active.publishDlEvent) active.publishDlEvent("assistant.delta", { delta: redactLikelySecrets(delta) });
-      for (const client of active.sseClients) {
-        client.send("assistant.delta", { delta });
-      }
+      broadcastSessionEvent(active, "assistant.delta", { delta });
     },
     onToolCallFinalized: (call) => {
       if (active.publishDlEvent) {
         active.publishDlEvent("tool.activity", { tool: call.function.name, activity: "proposed" });
       }
-      for (const client of active.sseClients) {
-        client.send("tool.call", {
-          id: call.id,
-          name: call.function.name,
-          arguments: call.function.arguments,
-        });
-      }
+      broadcastSessionEvent(active, "tool.call", {
+        id: call.id,
+        name: call.function.name,
+        arguments: call.function.arguments,
+      });
     },
     onToolResult: (result) => {
       if (active.publishDlEvent) {
         active.publishDlEvent("tool.activity", { tool: result.name, activity: result.ok ? "completed" : "failed", ok: result.ok });
       }
-      for (const client of active.sseClients) {
-        client.send("tool.result", {
-          toolCallId: result.tool_call_id,
-          name: result.name,
-          content: result.content,
-          ok: result.ok,
-        });
-      }
+      broadcastSessionEvent(active, "tool.result", {
+        toolCallId: result.tool_call_id,
+        name: result.name,
+        content: result.content,
+        ok: result.ok,
+      });
     },
     onUsage: (usage) => {
       if (active.publishDlEvent) {
@@ -1068,13 +1070,11 @@ async function runAgentTurnForSession(active: ActiveSession, config: AutopilotCo
           ...(usage.cost !== undefined ? { costUsd: usage.cost } : {}),
         });
       }
-      for (const client of active.sseClients) {
-        client.send("usage.update", {
-          promptTokens: usage.prompt_tokens,
-          completionTokens: usage.completion_tokens,
-          totalTokens: usage.total_tokens,
-        });
-      }
+      broadcastSessionEvent(active, "usage.update", {
+        promptTokens: usage.prompt_tokens,
+        completionTokens: usage.completion_tokens,
+        totalTokens: usage.total_tokens,
+      });
     },
     onUsageFinal: (usage) => {
       if (!runStore || !active.runId) return;
@@ -1087,18 +1087,14 @@ async function runAgentTurnForSession(active: ActiveSession, config: AutopilotCo
     },
     onWarning: (msg) => {
       if (active.publishDlEvent) active.publishDlEvent("status", { detail: redactLikelySecrets(msg) });
-      for (const client of active.sseClients) {
-        client.send("warning", { message: msg });
-      }
+      broadcastSessionEvent(active, "warning", { message: msg });
     },
     // A model-call retry: say so the way warnings are said. Text that streamed
     // in the failed attempt was already sent as deltas, so the line marks it.
     onModelRetry: (r) => {
       const msg = r.discardedText.trim() ? `${r.line} The cut-off reply above is discarded.` : r.line;
       if (active.publishDlEvent) active.publishDlEvent("status", { detail: msg });
-      for (const client of active.sseClients) {
-        client.send("warning", { message: msg });
-      }
+      broadcastSessionEvent(active, "warning", { message: msg });
     },
     onRunYield: (request) => {
       if (!runStore || !active.runId || request.runId !== active.runId) return;
@@ -1112,9 +1108,7 @@ async function runAgentTurnForSession(active: ActiveSession, config: AutopilotCo
       // Irreversible (#1125): no one confirms in a server session, so only a rule naming this exact action allows it.
       if (req.destructive) {
         const { decision, message } = unattendedDestructiveDecision(req, config.permissions, sessionFile.cwd);
-        for (const client of active.sseClients) {
-          client.send(decision.decision === "allow" ? "permission.granted" : "permission.denied", { tool: tool.name, args, reason: "irreversible", message });
-        }
+        broadcastSessionEvent(active, decision.decision === "allow" ? "permission.granted" : "permission.denied", { tool: tool.name, args, reason: "irreversible", message });
         return decision;
       }
       if (active.askDlPermission) return active.askDlPermission(req);
@@ -1130,9 +1124,7 @@ async function runAgentTurnForSession(active: ActiveSession, config: AutopilotCo
         const rule = evaluatePermissionRules({ tool: tool.name, args, cwd: sessionFile.cwd }, config.permissions);
         if (rule === "allow") return "allow";
         if (rule === "deny") {
-          for (const client of active.sseClients) {
-            client.send("permission.denied", { tool: tool.name, args, reason: "config_rule" });
-          }
+          broadcastSessionEvent(active, "permission.denied", { tool: tool.name, args, reason: "config_rule" });
           return "deny";
         }
       }
@@ -1140,15 +1132,11 @@ async function runAgentTurnForSession(active: ActiveSession, config: AutopilotCo
       // A PermissionRequest hook may decide before anyone is asked.
       const fromHook = await permissionFromHook(req, "edit");
       if (fromHook) {
-        for (const client of active.sseClients) {
-          client.send(fromHook.decision === "allow" ? "permission.granted" : "permission.denied", { tool: tool.name, args, reason: "hook" });
-        }
+        broadcastSessionEvent(active, fromHook.decision === "allow" ? "permission.granted" : "permission.denied", { tool: tool.name, args, reason: "hook" });
         return fromHook;
       }
 
-      for (const client of active.sseClients) {
-        client.send("permission.request", { tool: tool.name, args });
-      }
+      broadcastSessionEvent(active, "permission.request", { tool: tool.name, args });
       // In server mode without allowAll, we auto-deny after a brief wait
       // since there's no interactive user. Future: support async permission
       // approval via a separate endpoint.
@@ -1180,7 +1168,7 @@ async function runAgentTurnForSession(active: ActiveSession, config: AutopilotCo
       turnId,
       notify: (_kind, text) => {
         if (active.publishDlEvent) active.publishDlEvent("status", { detail: text });
-        for (const client of active.sseClients) client.send("warning", { message: text });
+        broadcastSessionEvent(active, "warning", { message: text });
       },
       save: async () => {
         await saveSession(sessionFile);
@@ -1266,9 +1254,7 @@ async function runAgentTurnForSession(active: ActiveSession, config: AutopilotCo
     }
     active.finishDlTurn?.("completed");
 
-    for (const client of active.sseClients) {
-      client.send("session.completed", { sessionId: sessionFile.id });
-    }
+    broadcastSessionEvent(active, "session.completed", { sessionId: sessionFile.id });
   } catch (err) {
     const rawMessage = (err as Error).message;
     const message = active.conversationId ? "dl_agent_turn_failed" : redactLikelySecrets(rawMessage);
@@ -1281,7 +1267,7 @@ async function runAgentTurnForSession(active: ActiveSession, config: AutopilotCo
         const stop = runStopForError(err, { runtimeBudgetExceeded, model: sessionFile.model });
         runStore.transition(active.runId, stop.status, stop.status === "failed" ? message : stop.reason);
         if (stop.status === "needs_input") {
-          for (const client of active.sseClients) client.send("run.needs_input", { runId: active.runId, reason: stop.reason });
+          broadcastSessionEvent(active, "run.needs_input", { runId: active.runId, reason: stop.reason });
         }
       }
     }
@@ -1290,9 +1276,7 @@ async function runAgentTurnForSession(active: ActiveSession, config: AutopilotCo
       const finalStatus = runStatus === "cancelled" ? "cancelled" : runStatus === "completed" ? "completed" : "failed";
       active.finishDlTurn(finalStatus, finalStatus === "failed" ? "agent_turn_failed" : undefined);
     }
-    for (const client of active.sseClients) {
-      client.send("error", { message, sessionId: sessionFile.id });
-    }
+    broadcastSessionEvent(active, "error", { message, sessionId: sessionFile.id });
   } finally {
     if (runtimeTimer) clearTimeout(runtimeTimer);
     active.controller = undefined;

@@ -62,7 +62,7 @@ async function withStubServer(password: string | undefined, fn: (url: string, se
       res.writeHead(200, { "Content-Type": "text/event-stream" });
       // Same wire format as src/server/sse.ts: the event name is on the SSE `event:` line only.
       res.write(`event: server.connected\ndata: {"timestamp":1}\n\n`);
-      res.write(`event: assistant.delta\ndata: {"delta":"ok"}\n\n`);
+      res.write(`event: assistant.delta\ndata: {"delta":"ok","sessionId":"s-1"}\n\n`);
       res.write(`event: session.completed\ndata: {"sessionId":"s-1"}\n\n`);
       res.end();
       return;
@@ -98,6 +98,112 @@ function runCli(env: Record<string, string | undefined>, args: string[]): Promis
     child.on("close", (code) => resolve({ code, stdout, stderr }));
   });
 }
+
+/** Feed exact read boundaries through fetch's real ReadableStream in an isolated child. */
+function runAttachChunks(chunks: string[], format: string): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  const moduleUrl = new URL("./attach-mode.ts", import.meta.url).href;
+  const loader = fileURLToPath(new URL("../node_modules/tsx/dist/loader.mjs", import.meta.url));
+  const script = `
+    import { runAttachMode } from ${JSON.stringify(moduleUrl)};
+    const chunks = ${JSON.stringify(chunks)};
+    const encoder = new TextEncoder();
+    globalThis.fetch = async (url, init) => {
+      if (init?.method === "POST") {
+        return Response.json({ sessionId: "target", status: "started" });
+      }
+      if (new URL(url).pathname !== "/event") throw new Error("Unexpected URL");
+      let index = 0;
+      return new Response(new ReadableStream({
+        pull(controller) {
+          if (index < chunks.length) controller.enqueue(encoder.encode(chunks[index++]));
+          else controller.close();
+        }
+      }), { headers: { "Content-Type": "text/event-stream" } });
+    };
+    await runAttachMode({ attachUrl: "http://127.0.0.1:1", prompt: "hello", format: ${JSON.stringify(format)} });
+  `;
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["--import", loader, "--input-type=module", "-e", script], {
+      env: { ...process.env },
+    });
+    let stdout = "";
+    let stderr = "";
+    const timeout = setTimeout(() => {
+      child.kill();
+      reject(new Error("attach did not finish on its own completion event"));
+    }, 20_000);
+    child.stdout.on("data", (data) => { stdout += data; });
+    child.stderr.on("data", (data) => { stderr += data; });
+    child.on("error", (error) => { clearTimeout(timeout); reject(error); });
+    child.on("close", (code) => { clearTimeout(timeout); resolve({ code, stdout, stderr }); });
+  });
+}
+
+const frame = (event: string, data: Record<string, unknown>) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+
+describe("attach stream session isolation (ENG-1246)", () => {
+  for (const format of ["text", "json", "stream-json"]) {
+    it(`${format} ignores another session's output, errors and completion`, async () => {
+      const chunks = [frame("server.connected", { timestamp: 1 })];
+      // Untagged data is also refused: old/malformed events must not leak between sessions.
+      for (const sessionId of [undefined, "other"]) {
+        chunks.push(
+          frame("assistant.delta", { sessionId, delta: "FOREIGN-TEXT" }),
+          frame("tool.call", { sessionId, id: "FOREIGN-CALL", name: "foreign", arguments: "{}" }),
+          frame("tool.result", { sessionId, toolCallId: "FOREIGN-CALL", name: "foreign", content: "FOREIGN-FILE", ok: true }),
+          frame("usage.update", { sessionId, promptTokens: 999, completionTokens: 999, totalTokens: 1998 }),
+          frame("warning", { sessionId, message: "FOREIGN-WARNING" }),
+          frame("error", { sessionId, message: "FOREIGN-ERROR" }),
+          frame("session.completed", { sessionId }),
+        );
+      }
+      chunks.push(
+        frame("assistant.delta", { sessionId: "target", delta: "own reply" }),
+        frame("tool.call", { sessionId: "target", id: "own-call", name: "read", arguments: "{}" }),
+        frame("tool.result", { sessionId: "target", toolCallId: "own-call", name: "read", content: "own file", ok: true }),
+        frame("usage.update", { sessionId: "target", promptTokens: 5, completionTokens: 3, totalTokens: 8 }),
+        frame("warning", { sessionId: "target", message: "own warning" }),
+        frame("session.completed", { sessionId: "target" }),
+      );
+      const result = await runAttachChunks(chunks, format);
+      assert.equal(result.code, 0, result.stderr);
+      assert.doesNotMatch(result.stdout + result.stderr, /FOREIGN|foreign|1998/);
+      if (format === "json") {
+        assert.deepEqual(JSON.parse(result.stdout), {
+          text: "own reply",
+          toolCalls: [{ id: "own-call", name: "read", arguments: "{}" }],
+          toolResults: [{ toolCallId: "own-call", name: "read", content: "own file", ok: true }],
+          usage: { promptTokens: 5, completionTokens: 3, totalTokens: 8 },
+          sessionId: "target",
+        });
+      } else if (format === "stream-json") {
+        assert.deepEqual(result.stdout.trim().split("\n").map((line) => JSON.parse(line)), [
+          { event: "text_delta", delta: "own reply" },
+          { event: "tool_call", id: "own-call", name: "read", arguments: "{}" },
+          { event: "tool_result", toolCallId: "own-call", name: "read", content: "own file", ok: true },
+          { event: "usage", promptTokens: 5, completionTokens: 3, totalTokens: 8 },
+          { event: "warning", message: "own warning" },
+        ]);
+      } else {
+        assert.equal(result.stdout, "own reply\n");
+        assert.match(result.stderr, /own file/);
+        assert.match(result.stderr, /own warning/);
+      }
+    });
+  }
+
+  it("preserves event names and data when a frame is split across reads", async () => {
+    const delta = frame("assistant.delta", { sessionId: "target", delta: "split reply" });
+    const splits = [delta.indexOf("\n") + 1, delta.indexOf("split reply") + 3, delta.length - 1];
+    for (const split of splits) {
+      const result = await runAttachChunks([
+        delta.slice(0, split), delta.slice(split), frame("session.completed", { sessionId: "target" }),
+      ], "text");
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(result.stdout, "split reply\n", `split at ${split}`);
+    }
+  });
+});
 
 describe("autopilot --attach against a password-protected server (ENG-1246)", () => {
   it("authenticates the prompt and the event stream from AUTOPILOT_SERVER_PASSWORD, header only", async () => {

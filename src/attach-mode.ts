@@ -94,6 +94,7 @@ async function streamSse(url: string, sessionId: string, format: PrintFormat, au
       try {
         const data = JSON.parse(event.data);
         if (data.event === "server.connected") return;
+        if (data.sessionId !== sessionId) return;
 
         switch (data.event) {
           case "assistant.delta":
@@ -198,6 +199,7 @@ async function streamSseJson(url: string, sessionId: string, auth: Record<string
       try {
         const data = JSON.parse(event.data);
         if (data.event === "server.connected") return;
+        if (data.sessionId !== sessionId) return;
 
         switch (data.event) {
           case "assistant.delta":
@@ -292,6 +294,8 @@ class EventSource {
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
+      let currentEvent = "";
+      let currentData = "";
 
       while (true) {
         const { done, value } = await reader.read();
@@ -300,8 +304,6 @@ class EventSource {
         const lines = buffer.split("\n");
         buffer = lines.pop() ?? "";
 
-        let currentEvent = "";
-        let currentData = "";
         for (const line of lines) {
           if (line.startsWith("event:")) {
             currentEvent = line.slice(6).trim();
