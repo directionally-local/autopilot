@@ -84,6 +84,19 @@ describe("long-tail presets", () => {
     });
   }
 
+  it("Eden AI sends its default model to its OpenAI-compatible endpoint", async () => {
+    registerProviderModels("edenai", []);
+    const auth = llmAuthFromConfig({ provider: "edenai", providers: { edenai: { apiKey: "test-key-123" } } });
+    seen.length = 0;
+    for await (const _ of runKimi({ ...auth, model: PROVIDER_PRESETS.edenai.defaultModel!, messages: [{ role: "user", content: "hi" }] })) {
+      /* drain */
+    }
+    assert.strictEqual(seen[0]!.url, "https://api.edenai.run/v3/chat/completions");
+    assert.strictEqual(seen[0]!.headers.get("authorization"), "Bearer test-key-123");
+    assert.strictEqual(seen[0]!.body.model, "openai/gpt-latest");
+    assert.deepStrictEqual(PROVIDER_PRESETS.edenai.apiKeyEnv, ["EDENAI_API_KEY"]);
+  });
+
   it("Cerebras gets its integration header", async () => {
     assert.strictEqual((await send("cerebras")).headers.get("x-cerebras-3rd-party-integration"), "autopilot");
   });
