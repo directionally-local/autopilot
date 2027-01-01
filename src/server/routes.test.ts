@@ -1,4 +1,4 @@
-import { createServer, type Server } from "node:http";
+import { createServer, request, type Server } from "node:http";
 import { execFileSync } from "node:child_process";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -354,6 +354,146 @@ describe("UserPromptSubmit hooks on server prompts", () => {
       await routes.cleanup();
       restoreEnv("XDG_CONFIG_HOME", oldConfigHome);
       restoreEnv("XDG_DATA_HOME", oldDataHome);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("GET /event stream receives session events (ENG-1246)", () => {
+  it("tags every event from two concurrent sessions on the same /event stream", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "autopilot-event-stream-"));
+    const oldConfigHome = process.env.XDG_CONFIG_HOME;
+    const oldDataHome = process.env.XDG_DATA_HOME;
+    const oldRunsDb = process.env.AUTOPILOT_RUNS_DB;
+    process.env.XDG_CONFIG_HOME = join(dir, "config");
+    process.env.XDG_DATA_HOME = join(dir, "data");
+    process.env.AUTOPILOT_RUNS_DB = join(dir, "runs.db");
+
+    // This regression must never fall through to a real provider, even under a configured CLI.
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (new URL(String(input)).hostname !== "127.0.0.1") throw new Error("unexpected non-local test request");
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    // Hold both model calls until they overlap, without timing-dependent sleeps.
+    const pendingReplies: Array<() => void> = [];
+    const llm = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        if (req.url?.includes("/models")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ object: "list", data: [{ id: "stub-model", object: "model", context_length: 128000 }] }));
+          return;
+        }
+        if (req.url?.includes("/chat/completions")) {
+          const reply = body.includes("say alpha") ? "alpha" : "beta";
+          pendingReplies.push(() => {
+            if (body.includes('"stream":true')) {
+              res.writeHead(200, { "Content-Type": "text/event-stream" });
+              const chunk = (delta: Record<string, unknown>, finish: string | null = null) =>
+                `data: ${JSON.stringify({ id: "chatcmpl-stub", object: "chat.completion.chunk", created: 1, model: "stub-model", choices: [{ index: 0, delta, finish_reason: finish }], ...(finish ? { usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 } } : {}) })}\n\n`;
+              res.write(chunk({ role: "assistant", content: reply }));
+              res.write(chunk({}, "stop"));
+              res.write("data: [DONE]\n\n");
+              res.end();
+              return;
+            }
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({
+              id: "chatcmpl-stub",
+              object: "chat.completion",
+              created: 1,
+              model: "stub-model",
+              choices: [{ index: 0, message: { role: "assistant", content: reply }, finish_reason: "stop" }],
+              usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
+            }));
+          });
+          if (pendingReplies.length === 2) for (const sendReply of pendingReplies) sendReply();
+          return;
+        }
+        res.writeHead(404);
+        res.end("no");
+      });
+    });
+    const { port: llmPort } = await listen(llm);
+
+    const routes = setupRoutes({
+      provider: "custom",
+      model: "stub-model",
+      baseUrl: `http://127.0.0.1:${llmPort}/v1`,
+      apiKey: "stub-key",
+    } as AutopilotConfig);
+    const server = createServer((req, res) => { void routes.handleRequest(req, res); });
+    let sseReq: ReturnType<typeof request> | undefined;
+    try {
+      const { port } = await listen(server);
+      let sseText = "";
+      let buffer = "";
+      const events: Array<{ event: string; data: Record<string, unknown> }> = [];
+      let markConnected!: () => void;
+      const connected = new Promise<void>((resolve) => { markConnected = resolve; });
+      let markCompleted!: () => void;
+      const completed = new Promise<void>((resolve) => { markCompleted = resolve; });
+      sseReq = request({ host: "127.0.0.1", port, path: "/event", method: "GET", headers: { Accept: "text/event-stream" } }, (res) => {
+        res.setEncoding("utf8");
+        res.on("data", (chunk: string) => {
+          sseText += chunk;
+          buffer += chunk;
+          const frames = buffer.split("\n\n");
+          buffer = frames.pop() ?? "";
+          for (const frame of frames) {
+            const event = frame.match(/^event: (.+)$/m)?.[1];
+            const data = frame.match(/^data: (.+)$/m)?.[1];
+            if (!event || !data) continue;
+            events.push({ event, data: JSON.parse(data) as Record<string, unknown> });
+            if (event === "server.connected") markConnected();
+            if (events.filter((entry) => entry.event === "session.completed").length === 2) markCompleted();
+          }
+        });
+      });
+      sseReq.on("error", () => {});
+      sseReq.end();
+      await connected;
+
+      const sessions = await Promise.all(["alpha", "beta"].map(async (reply) => {
+        const res = await fetch(`http://127.0.0.1:${port}/prompt`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prompt: `say ${reply}`, cwd: dir, model: "stub-model" }),
+        });
+        assert.equal(res.status, 202);
+        const { sessionId } = await res.json() as { sessionId: string };
+        return { sessionId, reply };
+      }));
+      let markTimedOut!: (error: Error) => void;
+      const timeout = setTimeout(() => { markTimedOut(new Error(`missing concurrent completion on /event; saw:\n${sseText}`)); }, 15_000);
+      try {
+        await Promise.race([completed, new Promise<never>((_, reject) => { markTimedOut = reject; })]);
+      } finally {
+        clearTimeout(timeout);
+      }
+      assert.equal(pendingReplies.length, 2, "both model calls overlapped");
+      assert.notEqual(sessions[0]!.sessionId, sessions[1]!.sessionId);
+      for (const entry of events.filter((entry) => entry.event !== "server.connected")) {
+        assert.ok(sessions.some(({ sessionId }) => sessionId === entry.data.sessionId), `${entry.event} has its session id`);
+      }
+      for (const { sessionId, reply } of sessions) {
+        const own = events.filter((entry) => entry.data.sessionId === sessionId);
+        assert.equal(own.filter((entry) => entry.event === "assistant.delta").map((entry) => entry.data.delta).join(""), reply);
+        assert.equal(own.filter((entry) => entry.event === "session.completed").length, 1);
+        assert.ok(own.some((entry) => entry.event === "usage.update"));
+      }
+    } finally {
+      sseReq?.destroy();
+      await close(server);
+      await routes.cleanup();
+      await close(llm);
+      restoreEnv("XDG_CONFIG_HOME", oldConfigHome);
+      restoreEnv("XDG_DATA_HOME", oldDataHome);
+      restoreEnv("AUTOPILOT_RUNS_DB", oldRunsDb);
+      globalThis.fetch = realFetch;
       await rm(dir, { recursive: true, force: true });
     }
   });

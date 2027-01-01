@@ -5,6 +5,7 @@
 
 import type { PrintFormat } from "./print-mode.js";
 import { PROMPT_BLOCKED_EXIT_CODE } from "./hooks/prompt-submit.js";
+import { readEnv } from "./util/env.js";
 
 export interface AttachModeOpts {
   attachUrl: string;
@@ -16,9 +17,31 @@ export interface AttachModeOpts {
   sessionId?: string;
 }
 
+/**
+ * Basic auth for a password-protected `autopilot serve` (AUTOPILOT_SERVER_PASSWORD, #911/ENG-1246).
+ * The server's legacy local API accepts username `autopilot` (or the pre-rename `kimiflare`) with
+ * that password; the checks in src/server/index.ts require the exact header, so this is the only
+ * credential mechanism. Returns {} when no password is configured, so an open local server works
+ * exactly as before. Credentials go only in the Authorization header: never in the URL, never logged.
+ */
+export function attachAuthHeaders(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const password = readEnv("SERVER_PASSWORD", env);
+  if (!password) return {};
+  return { Authorization: "Basic " + Buffer.from(`autopilot:${password}`).toString("base64") };
+}
+
+/** One-line guidance for a 401 from the server, without ever echoing the password. */
+export function unauthorizedMessage(authed: boolean): string {
+  return authed
+    ? "autopilot attach: 401 Unauthorized — the server rejected AUTOPILOT_SERVER_PASSWORD. Check the password the server was started with."
+    : "autopilot attach: 401 Unauthorized — this server requires a password. Set AUTOPILOT_SERVER_PASSWORD to the password it was started with and retry.";
+}
+
 export async function runAttachMode(opts: AttachModeOpts): Promise<void> {
   const url = opts.attachUrl.replace(/\/$/, "");
   const format = opts.format ?? "text";
+  const auth = attachAuthHeaders();
+  const authed = "Authorization" in auth;
 
   // If we have a sessionId, send follow-up; otherwise start new session
   const endpoint = opts.sessionId
@@ -34,13 +57,17 @@ export async function runAttachMode(opts: AttachModeOpts): Promise<void> {
 
   const response = await fetch(endpoint, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...auth },
     body: JSON.stringify(body),
   });
 
   if (!response.ok) {
     const text = await response.text().catch(() => "unknown error");
-    console.error(`autopilot attach: ${response.status} ${text}`);
+    if (response.status === 401) {
+      console.error(unauthorizedMessage(authed));
+    } else {
+      console.error(`autopilot attach: ${response.status} ${text}`);
+    }
     // 403 prompt_blocked: a UserPromptSubmit hook on the server blocked it.
     process.exit(response.status === 403 && text.includes('"prompt_blocked"') ? PROMPT_BLOCKED_EXIT_CODE : 1);
   }
@@ -51,15 +78,15 @@ export async function runAttachMode(opts: AttachModeOpts): Promise<void> {
   if (format === "json") {
     // For JSON format, we need to collect the full output.
     // Connect to SSE and accumulate.
-    await streamSseJson(url, sessionId);
+    await streamSseJson(url, sessionId, auth);
   } else {
     // text or stream-json: stream directly
-    await streamSse(url, sessionId, format);
+    await streamSse(url, sessionId, format, auth);
   }
 }
 
-async function streamSse(url: string, sessionId: string, format: PrintFormat): Promise<void> {
-  const eventSource = new EventSource(`${url}/event`);
+async function streamSse(url: string, sessionId: string, format: PrintFormat, auth: Record<string, string>): Promise<void> {
+  const eventSource = new EventSource(`${url}/event`, auth);
   let done = false;
 
   return new Promise((resolve, reject) => {
@@ -67,6 +94,7 @@ async function streamSse(url: string, sessionId: string, format: PrintFormat): P
       try {
         const data = JSON.parse(event.data);
         if (data.event === "server.connected") return;
+        if (data.sessionId !== sessionId) return;
 
         switch (data.event) {
           case "assistant.delta":
@@ -105,12 +133,14 @@ async function streamSse(url: string, sessionId: string, format: PrintFormat): P
             break;
           case "session.completed":
             done = true;
+            clearTimeout(timer);
             eventSource.close();
             if (format === "text") process.stdout.write("\n");
             resolve(undefined);
             break;
           case "error":
             done = true;
+            clearTimeout(timer);
             eventSource.close();
             if (format === "text") {
               process.stderr.write(`\n\x1b[31mError: ${data.message}\x1b[0m\n`);
@@ -128,35 +158,48 @@ async function streamSse(url: string, sessionId: string, format: PrintFormat): P
 
     eventSource.onerror = () => {
       if (!done) {
+        done = true;
+        clearTimeout(timer);
         eventSource.close();
-        reject(new Error("SSE connection failed"));
+        reject(new Error(eventSource.status === 401 ? unauthorizedMessage("Authorization" in auth) : "SSE connection failed"));
       }
     };
 
-    // Timeout safety
-    setTimeout(() => {
+    // Timeout safety (unref'd: it must not keep the CLI alive after completion)
+    const timer = setTimeout(() => {
       if (!done) {
+        done = true;
         eventSource.close();
         reject(new Error("SSE stream timed out after 10 minutes"));
       }
     }, 600_000);
+    timer.unref?.();
   });
 }
 
-async function streamSseJson(url: string, sessionId: string): Promise<void> {
+async function streamSseJson(url: string, sessionId: string, auth: Record<string, string>): Promise<void> {
   // Accumulate events and output final JSON
   const text: string[] = [];
   const toolCalls: Array<{ id: string; name: string; arguments: string }> = [];
   const toolResults: Array<{ toolCallId: string; name: string; content: string; ok: boolean }> = [];
   let usage: { promptTokens: number; completionTokens: number; totalTokens: number } | undefined;
 
-  const eventSource = new EventSource(`${url}/event`);
+  const eventSource = new EventSource(`${url}/event`, auth);
 
+  let settled = false;
   return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      eventSource.close();
+      reject(new Error("SSE stream timed out after 10 minutes"));
+    }, 600_000);
+    timer.unref?.();
     eventSource.onmessage = (event) => {
       try {
         const data = JSON.parse(event.data);
         if (data.event === "server.connected") return;
+        if (data.sessionId !== sessionId) return;
 
         switch (data.event) {
           case "assistant.delta":
@@ -176,6 +219,8 @@ async function streamSseJson(url: string, sessionId: string): Promise<void> {
             };
             break;
           case "session.completed":
+            settled = true;
+            clearTimeout(timer);
             eventSource.close();
             process.stdout.write(
               JSON.stringify(
@@ -193,6 +238,8 @@ async function streamSseJson(url: string, sessionId: string): Promise<void> {
             resolve(undefined);
             break;
           case "error":
+            settled = true;
+            clearTimeout(timer);
             eventSource.close();
             process.stdout.write(
               JSON.stringify({ error: data.message, sessionId }, null, 2) + "\n",
@@ -207,14 +254,12 @@ async function streamSseJson(url: string, sessionId: string): Promise<void> {
     };
 
     eventSource.onerror = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       eventSource.close();
-      reject(new Error("SSE connection failed"));
+      reject(new Error(eventSource.status === 401 ? unauthorizedMessage("Authorization" in auth) : "SSE connection failed"));
     };
-
-    setTimeout(() => {
-      eventSource.close();
-      reject(new Error("SSE stream timed out after 10 minutes"));
-    }, 600_000);
   });
 }
 
@@ -222,11 +267,15 @@ async function streamSseJson(url: string, sessionId: string): Promise<void> {
 class EventSource {
   private url: string;
   private controller: AbortController;
+  private auth: Record<string, string>;
+  /** HTTP status of a refused connection (e.g. 401), for error guidance. */
+  status = 0;
   onmessage: ((event: { data: string }) => void) | null = null;
   onerror: (() => void) | null = null;
 
-  constructor(url: string) {
+  constructor(url: string, auth: Record<string, string> = {}) {
     this.url = url;
+    this.auth = auth;
     this.controller = new AbortController();
     this.start();
   }
@@ -235,15 +284,18 @@ class EventSource {
     try {
       const response = await fetch(this.url, {
         signal: this.controller.signal,
-        headers: { Accept: "text/event-stream" },
+        headers: { Accept: "text/event-stream", ...this.auth },
       });
       if (!response.ok || !response.body) {
+        this.status = response.status;
         this.onerror?.();
         return;
       }
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
+      let currentEvent = "";
+      let currentData = "";
 
       while (true) {
         const { done, value } = await reader.read();
@@ -252,13 +304,28 @@ class EventSource {
         const lines = buffer.split("\n");
         buffer = lines.pop() ?? "";
 
-        let currentData = "";
         for (const line of lines) {
-          if (line.startsWith("data: ")) {
+          if (line.startsWith("event:")) {
+            currentEvent = line.slice(6).trim();
+          } else if (line.startsWith("data: ")) {
             currentData = line.slice(6);
           } else if (line === "" && currentData) {
-            this.onmessage?.({ data: currentData });
+            // The server names each event on the SSE `event:` line and leaves it out of the
+            // JSON payload (src/server/sse.ts), so put it back for the handlers.
+            let payload = currentData;
+            if (currentEvent) {
+              try {
+                const parsed = JSON.parse(currentData) as Record<string, unknown>;
+                if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && !("event" in parsed)) {
+                  payload = JSON.stringify({ ...parsed, event: currentEvent });
+                }
+              } catch {
+                // Not JSON: hand the raw data to the handler, which ignores malformed events.
+              }
+            }
+            this.onmessage?.({ data: payload });
             currentData = "";
+            currentEvent = "";
           }
         }
       }
