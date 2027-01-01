@@ -3,6 +3,8 @@
  * it, plus the startup notice and the trust action shared by `/trust` and
  * `autopilot trust`. See src/util/project-trust.ts for the trust model.
  */
+import { projectCommandFiles, readProjectCommandFile } from "../commands/project-files.js";
+import { parseFrontmatter } from "../commands/frontmatter.js";
 import { hookSettingsLocations } from "../hooks/settings.js";
 import { HOOK_EVENTS } from "../hooks/types.js";
 import { findProjectLspConfigPath } from "./lsp-config.js";
@@ -10,7 +12,7 @@ import { readProjectFile, trustProjectFiles, TRUST_PROJECT_ENV } from "./project
 
 export interface PendingProjectFile {
   path: string;
-  kind: "hooks" | "lsp";
+  kind: "hooks" | "lsp" | "commands";
   /** Human-readable lines naming what the file would run. */
   commands: string[];
 }
@@ -73,13 +75,24 @@ export function pendingProjectConfig(cwd: string): PendingProjectFile[] {
       if (commands.length > 0) out.push({ path: lspPath, kind: "lsp", commands });
     }
   }
+  for (const path of projectCommandFiles(cwd)) {
+    const read = readProjectCommandFile(path, cwd);
+    if (!read || read.trusted) continue;
+    const { data, body, errors } = parseFrontmatter(read.content);
+    if (errors.length > 0) continue;
+    const commands = ["Project slash-command template (review this file before trusting)"];
+    if (data.shell === "true" || data.shell === "yes") {
+      for (const match of body.matchAll(/!`([^`]+)`/g)) commands.push(`Shell: ${match[1]}`);
+    }
+    out.push({ path, kind: "commands", commands });
+  }
   return out;
 }
 
 /** Startup notice when this project has settings that were not loaded. */
 export function projectTrustNoticeText(pending: readonly PendingProjectFile[]): string | null {
   if (pending.length === 0) return null;
-  const files = pending.map((p) => `  ${p.path} (${p.kind === "hooks" ? "hooks" : "LSP servers"})`).join("\n");
+  const files = pending.map((p) => `  ${p.path} (${p.kind === "hooks" ? "hooks" : p.kind === "lsp" ? "LSP servers" : "slash commands"})`).join("\n");
   return (
     `This project has settings that run commands, and they were not loaded because you have not trusted them:\n${files}\n` +
     `Review them with /trust (or \`autopilot trust\` in this directory). For CI, set ${TRUST_PROJECT_ENV}=1.`

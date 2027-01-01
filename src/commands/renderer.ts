@@ -4,6 +4,7 @@ import { isAbsolute, relative, resolve as resolvePathJoin, basename as pathBasen
 import { promisify } from "node:util";
 import { isPathOutside } from "../util/paths.js";
 import type { CustomCommand, RenderResult } from "./types.js";
+import { readProjectCommandFile } from "./project-files.js";
 
 const execAsync = promisify(exec);
 const ARG_TOKEN_RE = /(?:"[^"]*"|'[^']*'|[^\s"']+)/g;
@@ -53,6 +54,12 @@ export async function renderCommand(
 ): Promise<RenderResult> {
   const warnings: string[] = [];
   const cwd = opts.cwd ?? process.cwd();
+  if (cmd.source === "project" && !cmd.importedFrom) {
+    const read = readProjectCommandFile(cmd.filepath, cwd);
+    if (!read?.trusted || cmd.projectContent === undefined || read.content !== cmd.projectContent) {
+      return { prompt: "", warnings: [`project command /${cmd.name} changed, is unreadable or is not trusted; review with /trust and reload commands`] };
+    }
+  }
   const maxFileBytes = opts.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
   const argsString = stripCommandName(rawInput);
   const args = tokenizeArgs(argsString);

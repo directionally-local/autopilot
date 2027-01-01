@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, symlink, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { filenameToCommandName, loadCustomCommands } from "./loader.js";
+import { trustProjectFiles } from "../util/project-trust.js";
 
 async function setup(): Promise<{ cwd: string; cleanup: () => Promise<void> }> {
   const cwd = await mkdtemp(join(tmpdir(), "kf-loader-"));
@@ -19,6 +20,7 @@ async function writeCmd(dir: string, rel: string, content: string): Promise<void
   const path = join(dir, rel);
   await mkdir(dirname(path), { recursive: true });
   await writeFile(path, content, "utf8");
+  trustProjectFiles([path]);
 }
 
 describe("filenameToCommandName", () => {

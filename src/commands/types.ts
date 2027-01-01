@@ -9,6 +9,8 @@ export type CustomCommand = {
   template: string;
   source: CommandSource;
   filepath: string;
+  /** Exact trusted native project file content used to build this cached command. */
+  projectContent?: string;
   mode?: Mode;
   model?: string;
   effort?: ReasoningEffort;

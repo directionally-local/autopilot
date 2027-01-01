@@ -150,6 +150,8 @@ export interface SlashContext {
   setShowSkillsPicker: (v: boolean) => void;
   /** Re-read the skills the `/` picker offers after /skills changed them (ENG-520). */
   reloadSkills?: () => void;
+  /** Reload native project commands after their files are trusted. */
+  reloadCustomCommands?: () => Promise<void>;
   setShowShellPicker: (v: boolean) => void;
   setShowChangelogImagePicker: (v: boolean) => void;
   setChangelogImageRepo: React.Dispatch<React.SetStateAction<{ owner: string; name: string } | null>>;
@@ -1652,17 +1654,17 @@ const handleLsp: Handler = (ctx, _rest, arg) => {
 };
 
 /**
- * `/trust` lists the project hook and LSP settings that were not loaded
+ * `/trust` lists project hooks, LSP settings and native slash commands not loaded
  * because they are untrusted, with every command they would run.
- * `/trust yes` trusts exactly those files' current content and reloads hooks.
+ * `/trust yes` trusts those files' current content and reloads hooks and commands.
  */
-const handleTrust: Handler = (ctx, _rest, arg) => {
+const handleTrust: Handler = async (ctx, _rest, arg) => {
   const { setEvents, mkKey } = ctx;
   const cwd = process.cwd();
   const info = (text: string) => setEvents((e) => [...e, { kind: "info", key: mkKey(), text }]);
   const pending = pendingProjectConfig(cwd);
   if (pending.length === 0) {
-    info("Nothing to trust: this project has no untrusted hooks or LSP servers.");
+    info("Nothing to trust: this project has no untrusted hooks, LSP servers or slash commands.");
     return true;
   }
   if (arg === "yes") {
@@ -1674,9 +1676,10 @@ const handleTrust: Handler = (ctx, _rest, arg) => {
       return true;
     }
     ctx.hooksManagerRef.current.reload();
+    await ctx.reloadCustomCommands?.();
     const lsp = trusted.some((p) => p.kind === "lsp");
     info(
-      `Trusted ${trusted.map((p) => p.path).join(", ")}. Project hooks are active now` +
+      `Trusted ${trusted.map((p) => p.path).join(", ")}. Project hooks and slash commands are active now` +
         (lsp ? "; restart autopilot to start the project's LSP servers." : "."),
     );
     return true;

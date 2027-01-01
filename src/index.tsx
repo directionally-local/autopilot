@@ -551,7 +551,7 @@ historyCmd
 
 program
   .command("trust")
-  .description("Review and trust this project's hooks and LSP servers (they do not run until trusted)")
+  .description("Review and trust this project's hooks, LSP servers and slash commands (they do not run until trusted)")
   .argument("[dir]", "project directory (default: the current directory)")
   .option("-y, --yes", "trust without asking (after reviewing the listed commands yourself)")
   .action(async (dir: string | undefined, opts: { yes?: boolean }) => {
@@ -560,7 +560,7 @@ program
     const cwd = resolve(dir ?? process.cwd());
     const pending = pendingProjectConfig(cwd);
     if (pending.length === 0) {
-      console.log("Nothing to trust: this project has no untrusted hooks or LSP servers.");
+      console.log("Nothing to trust: this project has no untrusted hooks, LSP servers or slash commands.");
       return;
     }
     console.log("These project files run commands on this machine and are not trusted:");
