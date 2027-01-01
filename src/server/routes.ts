@@ -134,6 +134,13 @@ function traceUserMessage(trace: TraceRecorder | undefined, text: string, attach
 
 const activeSessions = new Map<string, ActiveSession>();
 const activeRuns = new Map<string, ActiveSession>();
+/**
+ * Clients connected to the server-wide GET /event stream (legacy local API,
+ * e.g. `autopilot --attach`). Every session broadcasts to these clients;
+ * previously /event clients were never added to any session, so the stream
+ * only ever delivered `server.connected` (ENG-1246).
+ */
+const eventStreamClients = new Set<SseClient>();
 const MAX_NODE_TIMEOUT_MS = 2_147_000_000;
 
 function parseOptionalBudgetInteger(body: Record<string, unknown>, name: string, minimum = 1): number | null | undefined {
@@ -276,7 +283,7 @@ export function setupRoutes(config: AutopilotConfig, options: { dlRuntime?: DlAp
       sessionFile,
       messages: sessionFile.messages,
       executor: new ToolExecutor(tools),
-      sseClients: new Set(),
+      sseClients: eventStreamClients,
       runId: run.id,
       allowedTools,
       trace: await startSessionTrace(config, sessionFile, tools, sessionFile.messages),
@@ -622,7 +629,7 @@ export function setupRoutes(config: AutopilotConfig, options: { dlRuntime?: DlAp
           sessionFile,
           messages,
           executor,
-          sseClients: new Set(),
+          sseClients: eventStreamClients,
           runId: run.id,
           allowedTools: toolNames,
           privateHttpWarnings: new PrivateHttpWarningTracker(),
@@ -720,6 +727,10 @@ export function setupRoutes(config: AutopilotConfig, options: { dlRuntime?: DlAp
       // SSE event stream
       if (pathname === "/event" && method === "GET") {
         const client = createSseStream(res);
+        eventStreamClients.add(client);
+        res.on("close", () => {
+          eventStreamClients.delete(client);
+        });
         client.send("server.connected", { timestamp: Date.now() });
         // Client is kept alive; cleanup happens on disconnect
         return;
@@ -839,7 +850,7 @@ export function setupRoutes(config: AutopilotConfig, options: { dlRuntime?: DlAp
           messages,
           executor,
           hooks,
-          sseClients: new Set(),
+          sseClients: eventStreamClients,
           trace,
           nextTurnId: firstTurnId,
           privateHttpWarnings: new PrivateHttpWarningTracker(),
@@ -938,10 +949,11 @@ export function setupRoutes(config: AutopilotConfig, options: { dlRuntime?: DlAp
       active.shuttingDown = true;
       if (active.trace?.enabled) active.trace.emit("session_end", { reason: "exit" }, null);
       active.controller?.abort(new Error("server_shutdown"));
-      for (const client of active.sseClients) {
-        client.close();
-      }
     }
+    for (const client of eventStreamClients) {
+      client.close();
+    }
+    eventStreamClients.clear();
     activeRuns.clear();
     activeSessions.clear();
     dlApi.close();

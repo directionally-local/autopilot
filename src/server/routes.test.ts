@@ -1,4 +1,4 @@
-import { createServer, type Server } from "node:http";
+import { createServer, request, type Server } from "node:http";
 import { execFileSync } from "node:child_process";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -354,6 +354,106 @@ describe("UserPromptSubmit hooks on server prompts", () => {
       await routes.cleanup();
       restoreEnv("XDG_CONFIG_HOME", oldConfigHome);
       restoreEnv("XDG_DATA_HOME", oldDataHome);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("GET /event stream receives session events (ENG-1246)", () => {
+  it("delivers the session's assistant.delta and session.completed to a connected /event client", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "autopilot-event-stream-"));
+    const oldConfigHome = process.env.XDG_CONFIG_HOME;
+    const oldDataHome = process.env.XDG_DATA_HOME;
+    const oldRunsDb = process.env.AUTOPILOT_RUNS_DB;
+    process.env.XDG_CONFIG_HOME = join(dir, "config");
+    process.env.XDG_DATA_HOME = join(dir, "data");
+    process.env.AUTOPILOT_RUNS_DB = join(dir, "runs.db");
+
+    // Minimal OpenAI-compatible stub: one assistant reply, streaming or not.
+    const llm = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        if (req.url?.includes("/models")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ object: "list", data: [{ id: "stub-model", object: "model", context_length: 128000 }] }));
+          return;
+        }
+        if (req.url?.includes("/chat/completions")) {
+          if (body.includes('"stream":true')) {
+            res.writeHead(200, { "Content-Type": "text/event-stream" });
+            const chunk = (delta: Record<string, unknown>, finish: string | null = null) =>
+              `data: ${JSON.stringify({ id: "chatcmpl-stub", object: "chat.completion.chunk", created: 1, model: "stub-model", choices: [{ index: 0, delta, finish_reason: finish }], ...(finish ? { usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 } } : {}) })}\n\n`;
+            res.write(chunk({ role: "assistant", content: "stub reply ok" }));
+            res.write(chunk({}, "stop"));
+            res.write("data: [DONE]\n\n");
+            res.end();
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({
+            id: "chatcmpl-stub",
+            object: "chat.completion",
+            created: 1,
+            model: "stub-model",
+            choices: [{ index: 0, message: { role: "assistant", content: "stub reply ok" }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
+          }));
+          return;
+        }
+        res.writeHead(404);
+        res.end("no");
+      });
+    });
+    const { port: llmPort } = await listen(llm);
+
+    const routes = setupRoutes({
+      provider: "custom",
+      model: "stub-model",
+      baseUrl: `http://127.0.0.1:${llmPort}/v1`,
+      apiKey: "stub-key",
+    } as AutopilotConfig);
+    const server = createServer((req, res) => { void routes.handleRequest(req, res); });
+    let sseReq: ReturnType<typeof request> | undefined;
+    try {
+      const { port } = await listen(server);
+      let sseText = "";
+      let markConnected!: () => void;
+      const connected = new Promise<void>((resolve) => { markConnected = resolve; });
+      let markCompleted!: () => void;
+      const completed = new Promise<void>((resolve) => { markCompleted = resolve; });
+      sseReq = request({ host: "127.0.0.1", port, path: "/event", method: "GET", headers: { Accept: "text/event-stream" } }, (res) => {
+        res.setEncoding("utf8");
+        res.on("data", (chunk: string) => {
+          sseText += chunk;
+          if (sseText.includes("event: server.connected")) markConnected();
+          if (sseText.includes("event: session.completed")) markCompleted();
+        });
+      });
+      sseReq.on("error", () => {});
+      sseReq.end();
+      await connected;
+
+      const res = await fetch(`http://127.0.0.1:${port}/prompt`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: "say ok", cwd: dir, model: "stub-model" }),
+      });
+      assert.equal(res.status, 202);
+      await Promise.race([
+        completed,
+        new Promise<void>((_, reject) => setTimeout(() => reject(new Error(`no session.completed on /event; saw:\n${sseText}`)), 15000)),
+      ]);
+      assert.match(sseText, /event: assistant\.delta\ndata: \{"delta":"stub reply ok"\}/);
+      assert.match(sseText, /event: session\.completed\ndata: \{[^\n]*"sessionId"/);
+    } finally {
+      sseReq?.destroy();
+      await close(server);
+      await routes.cleanup();
+      await close(llm);
+      restoreEnv("XDG_CONFIG_HOME", oldConfigHome);
+      restoreEnv("XDG_DATA_HOME", oldDataHome);
+      restoreEnv("AUTOPILOT_RUNS_DB", oldRunsDb);
       await rm(dir, { recursive: true, force: true });
     }
   });
